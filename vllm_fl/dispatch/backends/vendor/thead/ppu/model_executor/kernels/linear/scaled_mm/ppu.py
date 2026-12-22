@@ -496,6 +496,44 @@ class PPUCutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
 
 
 class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+    def process_weights_after_loading(self, layer):
+        import os
+
+        if os.getenv("FL_PPU_BF16_DENSE") == "1" or not current_platform.has_device_capability(89):
+            params = self._get_layer_params(layer)
+            weight = params.weight.detach()
+            scales = params.block_scale.detach()
+            n, k = weight.shape
+            block_n, block_k = self.weight_group_shape
+            assert tuple(scales.shape) == (
+                (n + block_n - 1) // block_n,
+                (k + block_k - 1) // block_k,
+            )
+            # Decode checkpoint using its 2-D block scales on CPU for ZW810E (no native E4M3).
+            values = weight.cpu().float()
+            scale_grid = scales.cpu().float().repeat_interleave(block_n, dim=0)
+            scale_grid = scale_grid.repeat_interleave(block_k, dim=1)[:n, :k]
+            dense = (values * scale_grid).to(device=weight.device, dtype=torch.bfloat16)
+            replace_parameter(layer, "weight", dense)
+            layer._fl_ppu_bf16_decoded = True
+            return
+        super().process_weights_after_loading(layer)
+
+    def apply_weights(self, layer, x, bias=None, **kwargs):
+        import os
+
+        if getattr(layer, "_fl_ppu_bf16_decoded", False):
+            if os.getenv("FL_PPU_MM") == "1" and bias is None:
+                from vllm_fl.dispatch.backends.vendor.thead.ppu.gems.ppu_mm import (
+                    eligible,
+                    matmul,
+                )
+
+                if eligible(x, layer.weight):
+                    return matmul(x, layer.weight, x.dtype)
+            return torch.nn.functional.linear(x, layer.weight, bias)
+        return super().apply_weights(layer, x, bias=bias, **kwargs)
+
     def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
         super().__init__(config)
         act_scale_descriptor = config.activation_quant_key.scale

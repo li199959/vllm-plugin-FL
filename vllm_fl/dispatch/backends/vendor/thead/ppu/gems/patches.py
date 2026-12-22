@@ -705,3 +705,23 @@ def patch_flaggems_ops() -> None:
         _set_flaggems_override(flag_gems, mod_cat, "cat", cat)
     except Exception as exc:
         logger.debug("Skipped FlagGems cat fast path: %s", exc)
+
+
+def register_diffkv_backend() -> None:
+    """Register only when a PPU DiffKV path was explicitly requested."""
+    if not any(os.getenv(k) == "1" for k in (
+        "FL_MIMO_FAST_ATTN", "FL_MIMO_TILE", "FL_MIMO_PREFILL"
+    )):
+        return
+    from vllm.v1.attention.backends.registry import (
+        AttentionBackendEnum,
+        register_backend,
+    )
+
+    backend = AttentionBackendEnum.TRITON_ATTN_DIFFKV
+    path = f"{__package__}.diffkv.PPUDiffKVBackend"
+    if backend.is_overridden():
+        if backend.get_path() != path:
+            raise RuntimeError("Another plugin already registered TRITON_ATTN_DIFFKV")
+        return
+    register_backend(backend, path)

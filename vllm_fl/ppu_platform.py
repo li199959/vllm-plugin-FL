@@ -80,6 +80,11 @@ def install() -> None:
     use_gems = os.getenv("USE_FLAGGEMS") == "1"
     if use_gems:
         from vllm_fl.dispatch.backends.vendor.thead.ppu.gems.gems import hook_worker
+        from vllm_fl.dispatch.backends.vendor.thead.ppu.gems.patches import (
+            register_diffkv_backend,
+        )
+
+        register_diffkv_backend()
         hook_worker()
 
     from .dispatch import get_default_manager

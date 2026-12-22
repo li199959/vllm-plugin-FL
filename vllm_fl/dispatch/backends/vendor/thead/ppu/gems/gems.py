@@ -178,6 +178,14 @@ def initialize_worker() -> None:
     from .patches import patch_flaggems_ops
     patch_flaggems_ops()
 
+    if os.environ.get("FL_PPU_MIMO") == "1":
+        from . import ppu_ops
+
+        ppu_ops.install()
+    if os.environ.get("FL_SMALL_MM") == "1":
+        from .ppu_mm import register_mm
+
+        register_mm()
     if os.environ.get("FL_Q_ROUTE") == "1":
         from . import qwen_route
 

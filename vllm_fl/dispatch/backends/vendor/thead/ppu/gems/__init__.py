@@ -7,8 +7,12 @@ running ``vllm-plugin-FL`` on top of PPU vLLM images (``VLLM_FL_PPU=1``):
 
 - ``ppu_index``: Direct C-launcher dispatch (``HggcLauncher``) and low-overhead
   Triton elementwise, indexing, RMSNorm, SiLU-and-Mul, and cat kernels.
-- ``ppu_ops``: PPU Triton SwiGLU activation.
+- ``ppu_ops``: PPU Triton replacements for vocab embedding, Neox RoPE, 256-expert
+  grouped TopK routing, and SwiGLU (with optional clamp limit).
+- ``ppu_mm``: Small-batch BF16 and FP32 router/head Triton matmul kernels.
 - ``qwen_route``: 512-expert Top-10 softmax router for Qwen3.8-Flash-Next.
+- ``mimo_attn``: DiffKV (QK=192, V=128) SWA, Split-KV decode, and hybrid
+  prefill attention kernels for MiMo-V2.6-Flash-RL.
 - ``patches``: Runtime hooks for FlagGems and vLLM call sites (idempotent,
   env-gated, and free of build-time site-packages mutations).
 - ``gems``: FlagGems / FlagGems-vLLM operator registration and worker init.
