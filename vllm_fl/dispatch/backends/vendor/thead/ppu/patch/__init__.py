@@ -15,7 +15,7 @@ from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.utils import (
 
 __all__ = ["PATCH_REGISTRY", "install", "installed", "patch", "patch_value"]
 
-_CATEGORIES = ("bugfix", "enhancement")
+_CATEGORIES = ("bugfix", "enhancement", "performance")
 _installed = False
 
 

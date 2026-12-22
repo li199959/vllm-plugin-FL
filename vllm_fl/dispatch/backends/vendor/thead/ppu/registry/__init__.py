@@ -24,6 +24,7 @@ def register() -> None:
         linear_kernels,
         moe_backends,
         quant_config,
+        renderers,
         tuned_configs,
     )
 
@@ -31,6 +32,7 @@ def register() -> None:
         tuned_configs.register()
         linear_kernels.register()
         quant_config.register()
+        renderers.register()
         moe_backends.register()
     except Exception as exc:
         _registration_error = exc

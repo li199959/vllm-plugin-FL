@@ -244,6 +244,15 @@ class PPUPlatform(NvmlCudaPlatform):
         This is the sanctioned hook for platform-specific config defaults, and
         it is why none of these settings needs a patch.
         """
+        from vllm_fl.dispatch.backends.vendor.thead.ppu.renderers.qwen4exp_mode import (
+            select_qwen4exp_mode,
+        )
+
+
+        # Qwen4Exp checkpoints render chat through a native Python encoder when
+        # they ship no Jinja template; default them to the out-of-tree renderer.
+        select_qwen4exp_mode(vllm_config.model_config)
+
         if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
             from vllm_fl.dispatch.backends.vendor.thead.ppu.utils.deep_gemm_mega import (
                 check_mega_moe_supported,

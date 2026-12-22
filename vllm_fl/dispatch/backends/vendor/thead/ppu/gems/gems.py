@@ -178,6 +178,10 @@ def initialize_worker() -> None:
     from .patches import patch_flaggems_ops
     patch_flaggems_ops()
 
+    if os.environ.get("FL_Q_ROUTE") == "1":
+        from . import qwen_route
+
+        qwen_route.install()
 
     if (flag_gems.vendor_name, flaggems_vllm.vendor_name) != ("thead", "thead"):
         raise RuntimeError("Both Gems runtimes must detect thead")
