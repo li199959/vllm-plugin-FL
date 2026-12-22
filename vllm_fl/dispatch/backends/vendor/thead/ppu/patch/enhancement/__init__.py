@@ -16,6 +16,7 @@ from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement import deepep 
 from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement import deep_gemm_redirect  # noqa: F401
 from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement import extensible_kv_cache  # noqa: F401
 from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement import fused_moe_ppu
+from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement import int8_quant  # noqa: F401
 from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement import kernel_warmup  # noqa: F401
 from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement import mega_moe
 from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement import triton_warmup

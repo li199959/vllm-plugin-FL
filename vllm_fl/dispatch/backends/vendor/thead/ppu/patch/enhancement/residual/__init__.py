@@ -7,12 +7,14 @@ from __future__ import annotations
 
 from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.enhancement.residual import (
     all2all_deepep_shrink,
+    compilation_attention_ops,
     gpu_worker_max_split,
     kernel_moe_backend_literal,
 )
 
 _MODULES = (
     all2all_deepep_shrink,
+    compilation_attention_ops,
     gpu_worker_max_split,
     kernel_moe_backend_literal,
 )

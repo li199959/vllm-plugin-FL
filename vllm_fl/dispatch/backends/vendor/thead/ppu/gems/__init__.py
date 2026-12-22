@@ -13,6 +13,8 @@ running ``vllm-plugin-FL`` on top of PPU vLLM images (``VLLM_FL_PPU=1``):
 - ``qwen_route``: 512-expert Top-10 softmax router for Qwen3.8-Flash-Next.
 - ``mimo_attn``: DiffKV (QK=192, V=128) SWA, Split-KV decode, and hybrid
   prefill attention kernels for MiMo-V2.6-Flash-RL.
+- ``hy4_kernels`` / ``hy4_ops``: Strided MLA BMM, INT8 group quantization,
+  MLA Q-concat, cache write/gather, and RoPE hooks for Hy4-preview-W8A8-Full.
 - ``patches``: Runtime hooks for FlagGems and vLLM call sites (idempotent,
   env-gated, and free of build-time site-packages mutations).
 - ``gems``: FlagGems / FlagGems-vLLM operator registration and worker init.

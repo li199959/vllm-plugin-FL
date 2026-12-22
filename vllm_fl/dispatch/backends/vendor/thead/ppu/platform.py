@@ -244,6 +244,9 @@ class PPUPlatform(NvmlCudaPlatform):
         This is the sanctioned hook for platform-specific config defaults, and
         it is why none of these settings needs a patch.
         """
+        # Registering PPU custom ops here (rather than at plugin import) keeps
+        # the registration after torch and the platform are both initialised.
+        from vllm_fl.dispatch.backends.vendor.thead.ppu import ops  # noqa: F401
         from vllm_fl.dispatch.backends.vendor.thead.ppu.renderers.qwen4exp_mode import (
             select_qwen4exp_mode,
         )
@@ -296,6 +299,16 @@ class PPUPlatform(NvmlCudaPlatform):
         # 0 disables CUDA-graph-time split-KV heuristics, which measurably helps
         # FA3 on PPU.
         attention_config.flash_attn_max_num_splits_for_cuda_graph = 0
+
+        # Dispatch to PPU's sparse_attn_indexer implementation (registered as the
+        # `ppu_sparse_attn_indexer` custom op).
+        if "+sparse_attn_indexer" not in compilation_config.custom_ops:
+            compilation_config.custom_ops.append("+sparse_attn_indexer")
+
+        # Same for the glm5_next kpool indexer (additionally registers the
+        # `ppu_sparse_attn_indexer_kpool` custom op via vllm_fl.dispatch.backends.vendor.thead.ppu.ops).
+        if "+sparse_attn_indexer_kpool" not in compilation_config.custom_ops:
+            compilation_config.custom_ops.append("+sparse_attn_indexer_kpool")
 
         # Prefer the compiled dynamic_per_token_scaled_fp8_quant kernel over the
         # fused Triton kernel torch.compile generates from forward_native: on PPU

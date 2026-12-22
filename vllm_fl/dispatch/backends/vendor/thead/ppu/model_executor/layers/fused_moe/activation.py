@@ -15,6 +15,14 @@ from vllm.model_executor.layers.fused_moe.utils import (
 
 
 def swiglu_limit_func(output, input, swiglu_limit):
+    if (
+        os.getenv("USE_FLAGGEMS") == "1"
+        and os.getenv("FL_PPU_HY4") == "1"
+        and swiglu_limit > 0
+    ):
+        from vllm_fl.dispatch.backends.vendor.thead.ppu.gems.ppu_ops import silu_out
+
+        return silu_out(output, input, swiglu_limit)
     return upstream_limit(output, input, swiglu_limit)
 
 
@@ -40,6 +48,9 @@ def apply_moe_activation(
             from vllm_fl.dispatch.backends.vendor.thead.ppu.gems.ppu_ops import silu_out
 
             silu_out(output, input)
+            return output
+        if limit is not None and (topk_ids is None or expert_map is None):
+            swiglu_limit_func(output, input, limit)
             return output
     return upstream_activation(
         activation,

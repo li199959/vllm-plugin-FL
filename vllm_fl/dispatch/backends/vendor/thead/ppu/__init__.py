@@ -41,6 +41,7 @@ def register_out_of_tree() -> None:
         _PATCHES_APPLIED = True
 
     if not _REGISTRIES_APPLIED:
+        import vllm_fl.dispatch.backends.vendor.thead.ppu.ops  # noqa: F401
         from vllm_fl.dispatch.backends.vendor.thead.ppu import registry as ppu_registry
 
         ppu_registry.register()

@@ -20,6 +20,7 @@ import torch
 from vllm_fl.ppu_platform import rms_norm as ppu_norm, silu_and_mul as ppu_silu
 
 MIN_ROWS = int(os.getenv("FL_GEMS_MIN_ROWS", "0"))
+_PPU_HY4 = os.environ.get("FL_PPU_HY4") == "1"
 _FAST_INDEX = os.getenv("FL_FAST_INDEX") == "1"
 
 _FG_RMS = None
@@ -97,6 +98,16 @@ def rms_norm(layer, x, residual=None):
     if MIN_ROWS and x.numel() < MIN_ROWS * x.shape[-1]:
         return ppu_norm(layer, x, residual)
 
+    if (
+        _PPU_HY4
+        and residual is None
+        and x.ndim == 2
+        and layer.pass_weight
+        and layer.variance_size_override is None
+        and x.dtype == layer.weight.dtype == torch.bfloat16
+        and not x.is_contiguous()
+    ):
+        x = x.contiguous()
     if (
         layer.variance_size_override is not None
         or not layer.pass_weight
@@ -190,6 +201,14 @@ def initialize_worker() -> None:
         from . import qwen_route
 
         qwen_route.install()
+    if os.environ.get("FL_PPU_HY4") == "1":
+        from . import hy4_ops
+
+        hy4_ops.install()
+        if os.getenv("FL_HY_ROUTE") == "1":
+            from . import ppu_ops
+
+            ppu_ops.install(route_only=True)
 
     if (flag_gems.vendor_name, flaggems_vllm.vendor_name) != ("thead", "thead"):
         raise RuntimeError("Both Gems runtimes must detect thead")
