@@ -15,34 +15,39 @@ from vllm.v1.attention.backends.triton_attn_diffkv import (
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
-from .mimo_attn import count_leading_decodes, diffkv_attention, preallocate_segm_buffers
+from .mimo_attn import count_leading_decodes, diffkv_attention
 
 
 class PPUDiffKVMetadataBuilder(TritonAttentionDiffKVMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if os.getenv("FL_MIMO_FAST_ATTN") == "1":
-            preallocate_segm_buffers(
-                device,
-                self.num_heads_q,
-                16,
-                max(128, vllm_config.scheduler_config.max_num_seqs),
-            )
+        # vLLM sizes its scratch for small 3D batches. PPU also uses split-KV
+        # on larger batches. Reserve any extra capacity once, before capture.
+        capacity = vllm_config.scheduler_config.max_num_seqs
+        if (
+            os.getenv("FL_MIMO_FAST_ATTN") == "1"
+            and self.num_heads_q == 16 * self.num_heads_kv
+            and self.num_par_softmax_segments == 16
+            and self.softmax_segm_max.shape[0] < capacity
+        ):
+            for name in (
+                "softmax_segm_output",
+                "softmax_segm_max",
+                "softmax_segm_expsum",
+            ):
+                buf = getattr(self, name)
+                setattr(self, name, buf.new_empty((capacity, *buf.shape[1:])))
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         meta = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        if os.getenv("FL_MIMO_FAST_ATTN") == "1":
-            preallocate_segm_buffers(
-                self.device,
-                self.num_heads_q,
-                16,
-                max(128, common_attn_metadata.num_reqs),
+        if (
+            os.getenv("FL_MIMO_FAST_ATTN") == "1"
+            and common_attn_metadata.max_query_len > 1
+        ):
+            meta._fl_num_dec = count_leading_decodes(
+                common_attn_metadata.query_start_loc_cpu,
+                common_attn_metadata.num_reqs,
             )
-            if common_attn_metadata.max_query_len > 1:
-                meta._fl_num_dec = count_leading_decodes(
-                    common_attn_metadata.query_start_loc_cpu,
-                    common_attn_metadata.num_reqs,
-                )
         return meta
 
 
@@ -96,6 +101,11 @@ class PPUDiffKVImpl(TritonAttentionDiffKVImpl):
             sliding_window=self.sliding_window,
             sinks=self.sinks,
             num_leading_decodes=getattr(meta, "_fl_num_dec", 0),
+            workspace=(
+                meta.softmax_segm_output,
+                meta.softmax_segm_max,
+                meta.softmax_segm_expsum,
+            ),
             max_seqlen_k=meta.max_seq_len,
             use_fa_prefill=os.getenv("FL_MIMO_FA_PREFILL") == "1",
         ):

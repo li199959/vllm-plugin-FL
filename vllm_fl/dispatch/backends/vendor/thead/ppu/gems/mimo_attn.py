@@ -11,33 +11,29 @@ import triton.language as tl
 from .ppu_index import direct_launch_cfg
 
 _RCP_LN2 = 1.4426950408889634
-_SEGM_BUF = {}
 _C_DECODE = {}
 _C_REDUCE = {}
 _C_SWA_DEC = {}
 _C_SWA_MIX = {}
 
 
-def _get_segm_buffers(device, num_q_heads, nseg, min_seqs):
-    dev = torch.device(device)
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    dev = torch.device("cuda", dev_idx)
-    key = (dev_idx, num_q_heads, nseg)
-    buf = _SEGM_BUF.get(key)
-    if buf is None or buf[0].shape[0] < min_seqs:
-        cap = max(128, min_seqs)
-        seg_out = torch.empty((cap, num_q_heads, nseg, 128), dtype=torch.float32, device=dev)
-        seg_max = torch.empty((cap, num_q_heads, nseg), dtype=torch.float32, device=dev)
-        seg_exp = torch.empty((cap, num_q_heads, nseg), dtype=torch.float32, device=dev)
-        buf = (seg_out, seg_max, seg_exp)
-        _SEGM_BUF[key] = buf
-    return buf
-
-
-def preallocate_segm_buffers(device, num_q_heads, nseg, min_seqs):
-    """Pre-allocate split-KV scratch outside CUDA Graph capture."""
-    if not torch.cuda.is_current_stream_capturing():
-        _get_segm_buffers(device, num_q_heads, nseg, min_seqs)
+def _supports_split_kv(workspace, q, num_rows):
+    """Validate the dense pointer layout before launching any decode kernel."""
+    if workspace is None:
+        return False
+    heads = q.shape[1]
+    shapes = ((heads, 16, 128), (heads, 16), (heads, 16))
+    for buf, shape in zip(workspace, shapes, strict=True):
+        if (
+            buf is None
+            or buf.device != q.device
+            or buf.dtype != torch.float32
+            or buf.shape[1:] != shape
+            or buf.shape[0] < num_rows
+            or not buf.is_contiguous()
+        ):
+            return False
+    return True
 
 
 def count_leading_decodes(query_start_loc_cpu, num_reqs):
@@ -514,6 +510,7 @@ def diffkv_attention(
     num_leading_decodes=0,
     max_seqlen_k=0,
     use_fa_prefill=False,
+    workspace=None,
 ):
     """Fast Triton DiffKV attention for bf16 head_dim_qk=192, head_dim_v=128.
 
@@ -619,36 +616,14 @@ def diffkv_attention(
     if sinks is not None or g != 16:
         return False
 
-    if max_seqlen_q == 1:
+    # Decode rows are a prefix of a mixed batch. Check the entire workspace
+    # before writing output so a fallback never repeats a partial launch.
+    n_dec = num_seqs if max_seqlen_q == 1 else num_leading_decodes
+    if max_seqlen_q == 1 or 0 < n_dec < num_seqs:
+        if not _supports_split_kv(workspace, q, n_dec):
+            return False
         nseg = 16
-        seg_out, seg_max, seg_exp = _get_segm_buffers(q.device, num_q_heads, nseg, num_seqs)
-        aligned_d = strides_aligned and (
-            (out.data_ptr() | seg_out.data_ptr() | seg_max.data_ptr() | seg_exp.data_ptr()
-             | q.data_ptr() | kv_cache.data_ptr() | block_table.data_ptr()
-             | seqused_k.data_ptr() | cu_seqlens_q.data_ptr()) & 15
-        ) == 0
-        direct_launch_cfg(
-            _C_DECODE, (dev_idx, sk1, sk2, num_q_heads, g, block_size, 32, nseg),
-            _fl_diffkv_decode_kernel, num_seqs, num_kv_heads, nseg, dev_idx, aligned_d, 2, 2,
-            out, seg_out, seg_max, seg_exp, q, kv_cache, block_table, seqused_k, cu_seqlens_q, qk_scale,
-            bt_stride, qs0, qs1, os0, os1, sk0, sk1, sk2,
-            num_q_heads, g, block_size, 32, nseg,
-        )
-        aligned_r = ((os0 | os1) & 15) == 0 and (
-            (out.data_ptr() | seg_out.data_ptr() | seg_max.data_ptr() | seg_exp.data_ptr()
-             | cu_seqlens_q.data_ptr()) & 15
-        ) == 0
-        direct_launch_cfg(
-            _C_REDUCE, (dev_idx, num_q_heads, nseg),
-            _fl_diffkv_reduce_kernel, num_seqs, num_q_heads, 1, dev_idx, aligned_r, 4, 3,
-            out, seg_out, seg_max, seg_exp, cu_seqlens_q, os0, os1, num_q_heads, nseg,
-        )
-        return True
-
-    n_dec = num_leading_decodes
-    if 0 < n_dec < num_seqs:
-        nseg = 16
-        seg_out, seg_max, seg_exp = _get_segm_buffers(q.device, num_q_heads, nseg, n_dec)
+        seg_out, seg_max, seg_exp = workspace
         aligned_d = strides_aligned and (
             (out.data_ptr() | seg_out.data_ptr() | seg_max.data_ptr() | seg_exp.data_ptr()
              | q.data_ptr() | kv_cache.data_ptr() | block_table.data_ptr()
@@ -670,6 +645,8 @@ def diffkv_attention(
             _fl_diffkv_reduce_kernel, n_dec, num_q_heads, 1, dev_idx, aligned_r, 4, 3,
             out, seg_out, seg_max, seg_exp, cu_seqlens_q, os0, os1, num_q_heads, nseg,
         )
+        if max_seqlen_q == 1:
+            return True
         q_p = q[n_dec:]
         out_p = out[n_dec:]
         bt_p = block_table[n_dec:]
