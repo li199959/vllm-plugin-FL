@@ -1,0 +1,1615 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Compatibility wrapper for DeepGEMM API changes.
+
+Users of vLLM should always import **only** these wrappers.
+"""
+
+import ast
+import functools
+import importlib
+import json
+import os
+from collections.abc import Callable
+from enum import Enum
+from typing import Any, NoReturn
+
+import torch
+
+import vllm.envs as envs
+from vllm.logger import logger
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    get_fp8_min_max,
+)
+from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_deep_gemm
+from vllm.utils.math_utils import cdiv
+
+import vllm_fl.dispatch.backends.vendor.thead.ppu.envs as ppu_envs
+
+best_configs = None
+MAX_DECODE_BS = 1025
+CANDIDATE_Ms = [1, 2, 4, 8] + list(range(16, MAX_DECODE_BS, 16))
+
+
+@functools.cache
+def get_deep_gemm_best_configs():
+    config_dir = os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), "deepgemm_configs"
+    )
+    if not os.path.exists(config_dir):
+        return None
+    configs = os.listdir(config_dir)
+
+    config_dict_in_all = dict()
+
+    device_name = current_platform.get_device_name().replace(" ", "_")
+    device_name_signature = f",device_name={device_name}-"
+    logger.info_once("ppu deepgemm start loading config......")
+
+    for config in configs:
+        if device_name_signature not in config:
+            logger.debug_once(f"ppu deepgemm skipping device_name_signature {config}")
+            continue
+        logger.info_once(f"ppu deepgemm loading device_name_signature {config}")
+
+        config_file_path = os.path.join(config_dir, config)
+        config_dict = dict()
+
+        try:
+            with open(config_file_path) as f:
+                config_dict = json.load(f)
+            config_dict = dict(
+                [((x["M"], x["N"], x["K"], x["num_groups"]), x) for x in config_dict]
+            )
+        except FileNotFoundError:
+            logger.warning_once(f"Empty config found in {config_file_path}.")
+
+        if config_dict:
+            config_dict_in_all.update(config_dict)
+
+    if not config_dict_in_all:
+        logger.warning_once("No ppu deep gemm config found")
+
+    return config_dict_in_all
+
+
+@functools.cache
+def get_deep_gemm_config(M, N, K, num_groups):
+    best_configs = get_deep_gemm_best_configs()
+    if best_configs is not None:
+        # find neariest config
+        config = None
+        if (M, N, K, num_groups) in best_configs:
+            config = ast.literal_eval(best_configs[(M, N, K, num_groups)]["config"])
+            logger.debug_once("directly hit best config")
+        else:
+
+            def find_closest(lst, x):
+                # As a dividing line of P and D
+                if M > MAX_DECODE_BS:
+                    return -1
+                else:
+                    return min(lst, key=lambda y: abs(y - x))
+
+            candidate_Ms = CANDIDATE_Ms
+            M_candidate = find_closest(candidate_Ms, M)
+            if (M_candidate, N, K, num_groups) in best_configs:
+                config = ast.literal_eval(
+                    best_configs[(M_candidate, N, K, num_groups)]["config"]
+                )
+                logger.debug_once("find closest best config")
+        if config is None:
+            logger.debug_once(
+                f"No config matched for M={M} N={N} K={K} num_groups = {num_groups}"
+            )
+            return None
+
+        num_sms = config["num_min_sms"]
+        block_m = config["best_block_m"]
+        block_n = config["best_block_n"]
+        block_k = config["block_k"]
+        warp_m = config["warp_m"]
+        warp_n = config["warp_n"]
+        num_stages = config["best_num_stages"]
+        smem_config = config["best_smem_config"]
+        return (
+            num_sms,
+            block_m,
+            block_n,
+            block_k,
+            warp_m,
+            warp_n,
+            num_stages,
+            smem_config,
+        )
+    else:
+        return None
+
+
+class DeepGemmQuantScaleFMT(Enum):
+    # Float32 scales in Float32 tensor
+    FLOAT32 = 0
+    # Compute float32 scales and ceil the scales to UE8M0.
+    # Keep the scales in Float32 tensor.
+    FLOAT32_CEIL_UE8M0 = 1
+    # Compute float32 scales and ceil the scales to UE8M0.
+    # Pack the scales into a int32 tensor where each int32
+    # element contains 4 scale values.
+    UE8M0 = 2
+
+    @classmethod
+    def init_oracle_cache(cls) -> None:
+        """Initialize the oracle decision and store it in the class cache"""
+        cached = getattr(cls, "_oracle_cache", None)
+        if cached is not None:
+            return
+
+        use_e8m0 = (
+            envs.VLLM_USE_DEEP_GEMM_E8M0
+            and is_deep_gemm_supported()
+            and (_fp8_gemm_nt_impl is not None)
+        )
+        if not use_e8m0:
+            cls._oracle_cache = cls.FLOAT32  # type: ignore
+            return
+
+        cls._oracle_cache = (  # type: ignore
+            cls.UE8M0
+            if current_platform.is_device_capability_family(100)
+            else cls.FLOAT32_CEIL_UE8M0
+        )
+
+    @classmethod
+    def from_oracle(cls) -> "DeepGemmQuantScaleFMT":
+        """Return the pre-initialized oracle decision"""
+        cached = getattr(cls, "_oracle_cache", None)
+        assert cached is not None, "DeepGemmQuantScaleFMT oracle cache not initialized"
+        return cached
+
+
+@functools.cache
+def is_deep_gemm_supported() -> bool:
+    """Return `True` if DeepGEMM is supported on the current platform.
+    Currently, only Hopper and Blackwell GPUs are supported.
+    """
+    is_supported_arch = current_platform.is_ppu()
+    return envs.VLLM_USE_DEEP_GEMM and has_deep_gemm() and is_supported_arch
+
+
+@functools.cache
+def is_deep_gemm_e8m0_used() -> bool:
+    """Return `True` if vLLM is configured to use DeepGEMM "
+    "E8M0 scale on a Hopper or Blackwell-class GPU.
+    """
+    logger.info_once("PPU DeepGEMM do not support E8M0", scope="local")
+    return False
+
+
+def _missing(*_: Any, **__: Any) -> NoReturn:
+    """Placeholder for unavailable DeepGEMM backend."""
+    raise RuntimeError(
+        "PPU DeepGEMM backend is not available or outdated. Please install or "
+        "update the `deep_gemm` to a newer version."
+    )
+
+
+# dense gemm and gourp gemm
+_fp8_gemm_nt_impl: Callable[..., Any] | None = None
+_fp8_einsum_impl: Callable[..., Any] | None = None
+_fp8_grouped_nopad_impl: Callable[..., Any] | None = None
+_grouped_masked_impl: Callable[..., Any] | None = None
+_int8_gemm_nt_impl: Callable[..., Any] | None = None
+_int8_einsum_impl: Callable[..., Any] | None = None
+_int8_grouped_nopad_impl: Callable[..., Any] | None = None
+_int8_grouped_masked_impl: Callable[..., Any] | None = None
+_bf16_gemm_nt_impl: Callable[..., Any] | None = None
+_bf16_grouped_nopad_impl: Callable[..., Any] | None = None
+_bf16_grouped_masked_impl: Callable[..., Any] | None = None
+_fp4_grouped_nopad_impl: Callable[..., Any] | None = None
+_fp4_grouped_fused_impl: Callable[..., Any] | None = None
+_fp4_grouped_masked_impl: Callable[..., Any] | None = None
+_fp8_fp4_grouped_nopad_impl: Callable[..., Any] | None = None
+_fp8_fp4_grouped_fused_impl: Callable[..., Any] | None = None
+_fp8_fp4_grouped_masked_impl: Callable[..., Any] | None = None
+_preprocess_weights_and_scales_impl: Callable[..., Any] | None = None
+_w4a16_grouped_nopad_impl: Callable[..., Any] | None = None
+_w4a16_grouped_fused_impl: Callable[..., Any] | None = None
+_w4a16_grouped_masked_impl: Callable[..., Any] | None = None
+
+# mqa logtiss
+_fp8_mqa_logits_impl: Callable[..., Any] | None = None
+_fp8_paged_mqa_logits_impl: Callable[..., Any] | None = None
+_int8_mqa_logits_impl: Callable[..., Any] | None = None
+_int8_paged_mqa_logits_impl: Callable[..., Any] | None = None
+_fp8_fp4_mqa_logits_impl: Callable[..., Any] | None = None
+_fp8_fp4_paged_mqa_logits_impl: Callable[..., Any] | None = None
+_fp4_mqa_avg_logits_impl: Callable[..., Any] | None = None
+_fp4_paged_mqa_avg_logits_impl: Callable[..., Any] | None = None
+_get_paged_mqa_logits_metadata_impl: Callable[..., Any] | None = None
+_tf32_hc_prenorm_gemm_impl: Callable[..., Any] | None = None
+_mega_mhc_impl: Callable[..., Any] | None = None
+
+# auxiliary
+_get_mn_major_tma_aligned_tensor_impl: Callable[..., Any] | None = None
+_get_mk_alignment_for_contiguous_layout_impl: Callable[..., Any] | None = None
+_transform_sf_into_required_layout_impl: Callable[..., Any] | None = None
+_set_compile_mode_impl: Callable[..., Any] | None = None
+_get_compile_mode_impl: Callable[..., Any] | None = None
+_moe_align_block_size_impl: Callable[..., Any] | None = None
+
+# fused activation (+ optional quant)
+#
+# `ActivationMode` picks the gate/up math, `QuantMode` the epilogue:
+#   * `activation_and_mul(activation_mode, quant_mode, input, ...)` -- dense.
+#   * `activation_and_mul_masked(activation_mode, quant_mode, input[E, T, 2N],
+#     masked_m, ...)` -- the latter additionally skips every row beyond each
+#     expert's valid token count.
+_activation_mode_impl: Any | None = None
+_quant_mode_impl: Any | None = None
+_activation_and_mul_impl: Callable[..., Any] | None = None
+_activation_and_mul_masked_impl: Callable[..., Any] | None = None
+
+
+def _lazy_init() -> None:
+    """Import deep_gemm and resolve symbols on first use."""
+
+    global _fp8_gemm_nt_impl, _fp8_einsum_impl
+    global _grouped_masked_impl, _fp8_grouped_nopad_impl
+    global _int8_gemm_nt_impl, _int8_einsum_impl
+    global _int8_grouped_nopad_impl, _int8_grouped_masked_impl
+    global _bf16_gemm_nt_impl
+    global _bf16_grouped_nopad_impl, _bf16_grouped_masked_impl
+    global _fp4_grouped_nopad_impl, _fp4_grouped_fused_impl, _fp4_grouped_masked_impl
+    global \
+        _fp8_fp4_grouped_nopad_impl, \
+        _fp8_fp4_grouped_fused_impl, \
+        _fp8_fp4_grouped_masked_impl
+    global _preprocess_weights_and_scales_impl
+    global \
+        _w4a16_grouped_nopad_impl, \
+        _w4a16_grouped_fused_impl, \
+        _w4a16_grouped_masked_impl
+    global _set_compile_mode_impl, _get_compile_mode_impl
+    global _fp8_mqa_logits_impl, _fp8_paged_mqa_logits_impl
+    global _int8_mqa_logits_impl, _int8_paged_mqa_logits_impl
+    global _fp8_fp4_mqa_logits_impl, _fp8_fp4_paged_mqa_logits_impl
+    global _fp4_mqa_avg_logits_impl, _fp4_paged_mqa_avg_logits_impl
+    global _get_paged_mqa_logits_metadata_impl
+    global _tf32_hc_prenorm_gemm_impl
+    global _mega_mhc_impl
+    global _get_mn_major_tma_aligned_tensor_impl
+    global _get_mk_alignment_for_contiguous_layout_impl
+    global _transform_sf_into_required_layout_impl
+    global _moe_align_block_size_impl
+    global \
+        _activation_mode_impl, \
+        _quant_mode_impl, \
+        _activation_and_mul_impl, \
+        _activation_and_mul_masked_impl
+
+    # fast path
+    if (
+        _fp8_gemm_nt_impl is not None
+        or _fp8_einsum_impl is not None
+        or _grouped_masked_impl is not None
+        or _fp8_grouped_nopad_impl is not None
+        or _int8_gemm_nt_impl is not None
+        or _int8_einsum_impl is not None
+        or _int8_grouped_nopad_impl is not None
+        or _int8_grouped_masked_impl is not None
+        or _bf16_gemm_nt_impl is not None
+        or _bf16_grouped_nopad_impl is not None
+        or _bf16_grouped_masked_impl is not None
+        or _fp4_grouped_nopad_impl is not None
+        or _fp4_grouped_fused_impl is not None
+        or _fp4_grouped_masked_impl is not None
+        or _fp8_fp4_grouped_nopad_impl is not None
+        or _fp8_fp4_grouped_fused_impl is not None
+        or _fp8_fp4_grouped_masked_impl is not None
+        or _preprocess_weights_and_scales_impl is not None
+        or _w4a16_grouped_nopad_impl is not None
+        or _w4a16_grouped_fused_impl is not None
+        or _w4a16_grouped_masked_impl is not None
+        or _fp8_mqa_logits_impl is not None
+        or _fp8_paged_mqa_logits_impl is not None
+        or _int8_mqa_logits_impl is not None
+        or _int8_paged_mqa_logits_impl is not None
+        or _fp8_fp4_mqa_logits_impl is not None
+        or _fp8_fp4_paged_mqa_logits_impl is not None
+        or _fp4_mqa_avg_logits_impl is not None
+        or _fp4_paged_mqa_avg_logits_impl is not None
+        or _get_paged_mqa_logits_metadata_impl is not None
+        or _tf32_hc_prenorm_gemm_impl is not None
+        or _mega_mhc_impl is not None
+        or _get_mk_alignment_for_contiguous_layout_impl is not None
+        or _transform_sf_into_required_layout_impl is not None
+        or _moe_align_block_size_impl is not None
+        or _activation_and_mul_impl is not None
+    ):
+        return
+
+    if not has_deep_gemm():
+        return
+
+    # Set up deep_gemm cache path
+    DEEP_GEMM_JIT_CACHE_ENV_NAME = "DG_JIT_CACHE_DIR"
+    if not os.environ.get(DEEP_GEMM_JIT_CACHE_ENV_NAME, None):
+        os.environ[DEEP_GEMM_JIT_CACHE_ENV_NAME] = os.path.join(
+            envs.VLLM_CACHE_ROOT, "deep_gemm"
+        )
+
+    _dg = importlib.import_module("deep_gemm")
+
+    _fp8_gemm_nt_impl = getattr(_dg, "gemm_fp8_fp8_bf16_nt", None)
+    _fp8_einsum_impl = getattr(_dg, "fp8_einsum", None)
+    _fp8_grouped_nopad_impl = getattr(_dg, "m_grouped_gemm_fp8_fp8_bf16_nt_nopad", None)
+    _grouped_masked_impl = getattr(_dg, "fp8_m_grouped_gemm_nt_masked", None)
+    _fp8_mqa_logits_impl = getattr(_dg, "fp8_mqa_logits", None)
+    _fp8_paged_mqa_logits_impl = getattr(_dg, "fp8_paged_mqa_logits", None)
+    _int8_mqa_logits_impl = getattr(_dg, "int8_mqa_logits", None)
+    _int8_paged_mqa_logits_impl = getattr(_dg, "int8_paged_mqa_logits", None)
+    _fp8_fp4_mqa_logits_impl = getattr(_dg, "fp8_fp4_mqa_logits", None)
+    _fp8_fp4_paged_mqa_logits_impl = getattr(_dg, "fp8_fp4_paged_mqa_logits", None)
+    _fp4_mqa_avg_logits_impl = getattr(_dg, "fp8_fp4_mqa_avg_logits", None)
+    _fp4_paged_mqa_avg_logits_impl = getattr(_dg, "fp8_fp4_paged_mqa_avg_logits", None)
+    _get_paged_mqa_logits_metadata_impl = getattr(
+        _dg, "get_paged_mqa_logits_metadata", None
+    )
+    _tf32_hc_prenorm_gemm_impl = getattr(_dg, "tf32_hc_prenorm_gemm", None)
+    _mega_mhc_impl = getattr(_dg, "mega_mhc", None)
+    _get_mn_major_tma_aligned_tensor_impl = getattr(
+        _dg, "get_mn_major_tma_aligned_tensor", None
+    )
+    _get_mk_alignment_for_contiguous_layout_impl = getattr(
+        _dg, "get_mk_alignment_for_contiguous_layout", None
+    )
+    _transform_sf_into_required_layout_impl = getattr(
+        _dg, "transform_sf_into_required_layout", None
+    )
+    _int8_gemm_nt_impl = getattr(_dg, "gemm_int8_int8_bf16_nt", None)
+    _int8_einsum_impl = getattr(_dg, "int8_einsum", None)
+    _int8_grouped_nopad_impl = getattr(
+        _dg, "m_grouped_gemm_int8_int8_bf16_nt_nopad", None
+    )
+    _int8_grouped_masked_impl = getattr(
+        _dg, "m_grouped_gemm_int8_int8_bf16_nt_masked", None
+    )
+    _bf16_gemm_nt_impl = getattr(_dg, "gemm_bf16_bf16_bf16_nt", None)
+    _bf16_grouped_nopad_impl = getattr(
+        _dg, "m_grouped_gemm_bf16_bf16_bf16_nt_nopad", None
+    )
+    _bf16_grouped_masked_impl = getattr(
+        _dg, "m_grouped_gemm_bf16_bf16_bf16_nt_masked", None
+    )
+    _fp4_grouped_nopad_impl = getattr(_dg, "m_grouped_gemm_fp4_fp4_bf16_nt_nopad", None)
+    _fp4_grouped_fused_impl = getattr(_dg, "m_grouped_gemm_fp4_fp4_bf16_nt_fused", None)
+    _fp4_grouped_masked_impl = getattr(
+        _dg, "m_grouped_gemm_fp4_fp4_bf16_nt_masked", None
+    )
+    _fp8_fp4_grouped_nopad_impl = getattr(
+        _dg, "m_grouped_gemm_fp8_fp4_bf16_nt_nopad", None
+    )
+    _fp8_fp4_grouped_fused_impl = getattr(
+        _dg, "m_grouped_gemm_fp8_fp4_bf16_nt_fused", None
+    )
+    _fp8_fp4_grouped_masked_impl = getattr(
+        _dg, "m_grouped_gemm_fp8_fp4_bf16_nt_masked", None
+    )
+    _preprocess_weights_and_scales_impl = getattr(
+        _dg, "preprocess_weights_and_scales", None
+    )
+    _w4a16_grouped_nopad_impl = getattr(_dg, "m_grouped_gemm_w4a16_nopad", None)
+    _w4a16_grouped_fused_impl = getattr(_dg, "m_grouped_gemm_w4a16_fused", None)
+    _w4a16_grouped_masked_impl = getattr(_dg, "m_grouped_gemm_w4a16_masked", None)
+    _get_compile_mode_impl = getattr(_dg, "get_compile_mode", None)
+    _set_compile_mode_impl = getattr(_dg, "set_compile_mode", None)
+    _moe_align_block_size_impl = getattr(_dg, "moe_align_block_size", None)
+    _activation_mode_impl = getattr(_dg, "ActivationMode", None)
+    _quant_mode_impl = getattr(_dg, "QuantMode", None)
+    _activation_and_mul_impl = getattr(_dg, "activation_and_mul", None)
+    _activation_and_mul_masked_impl = getattr(_dg, "activation_and_mul_masked", None)
+    DeepGemmQuantScaleFMT.init_oracle_cache()
+
+
+def get_num_sms() -> int:
+    _lazy_init()
+    _dg = importlib.import_module("deep_gemm")
+    return int(_dg.get_num_sms())
+
+
+@functools.cache
+def get_mk_alignment_for_contiguous_layout(
+    is_blockwise: bool | None = False,
+    is_mxfp4: bool | None = False,
+) -> list[int]:
+    # ppu bf16 and int8 don't need 128 align
+    # ppu mxfp4 need 16 align
+    if is_mxfp4:
+        block = 16
+    elif is_blockwise:
+        block = 128
+    else:
+        block = 1
+    return [1, block]
+
+
+def get_col_major_tma_aligned_tensor(x: torch.Tensor) -> torch.Tensor:
+    """Wrapper for DeepGEMM's get_mn_major_tma_aligned_tensor"""
+    _lazy_init()
+    if _get_mn_major_tma_aligned_tensor_impl is None:
+        return _missing()
+    return _get_mn_major_tma_aligned_tensor_impl(x)
+
+
+def fp8_gemm_nt(*args, **kwargs):
+    _lazy_init()
+    if _fp8_gemm_nt_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp8_gemm_nt_impl(*args, **kwargs)
+
+
+def m_grouped_fp8_gemm_nt_nopad(*args, **kwargs):
+    _lazy_init()
+    if _fp8_grouped_nopad_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp8_grouped_nopad_impl(*args, **kwargs)
+
+
+def fp8_m_grouped_gemm_nt_masked(*args, **kwargs):
+    _lazy_init()
+    if _grouped_masked_impl is None:
+        return _missing(*args, **kwargs)
+    return _grouped_masked_impl(*args, **kwargs)
+
+
+def int8_gemm_nt(*args, **kwargs):
+    _lazy_init()
+    if _int8_gemm_nt_impl is None:
+        return _missing(*args, **kwargs)
+    return _int8_gemm_nt_impl(*args, **kwargs)
+
+
+def fp8_einsum(*args, **kwargs):
+    _lazy_init()
+    if _fp8_einsum_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp8_einsum_impl(*args, **kwargs)
+
+
+def has_fp8_einsum() -> bool:
+    """Whether DeepGEMM exposes its FP8 einsum entry point."""
+    if not is_deep_gemm_supported():
+        return False
+    _lazy_init()
+    return _fp8_einsum_impl is not None
+
+
+def int8_einsum(*args, **kwargs):
+    _lazy_init()
+    if _int8_einsum_impl is None:
+        return _missing(*args, **kwargs)
+    return _int8_einsum_impl(*args, **kwargs)
+
+
+def m_grouped_int8_gemm_nt_nopad(*args, **kwargs):
+    _lazy_init()
+    if _int8_grouped_nopad_impl is None:
+        return _missing(*args, **kwargs)
+    return _int8_grouped_nopad_impl(*args, **kwargs)
+
+
+def int8_m_grouped_gemm_nt_masked(*args, **kwargs):
+    _lazy_init()
+    if _int8_grouped_masked_impl is None:
+        return _missing(*args, **kwargs)
+    return _int8_grouped_masked_impl(*args, **kwargs)
+
+
+def bf16_gemm_nt(*args, **kwargs):
+    _lazy_init()
+    if _bf16_gemm_nt_impl is None:
+        return _missing(*args, **kwargs)
+    return _bf16_gemm_nt_impl(*args, **kwargs)
+
+
+def m_grouped_bf16_gemm_nt_nopad(*args, **kwargs):
+    _lazy_init()
+    if _bf16_grouped_nopad_impl is None:
+        return _missing(*args, **kwargs)
+    return _bf16_grouped_nopad_impl(*args, **kwargs)
+
+
+def m_grouped_fp4_gemm_nt_nopad(*args, **kwargs):
+    _lazy_init()
+    if _fp4_grouped_nopad_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp4_grouped_nopad_impl(*args, **kwargs)
+
+
+def m_grouped_fp4_gemm_nt_fused(*args, **kwargs):
+    _lazy_init()
+    if _fp4_grouped_fused_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp4_grouped_fused_impl(*args, **kwargs)
+
+
+def fp4_m_grouped_gemm_nt_masked(*args, **kwargs):
+    _lazy_init()
+    if _fp4_grouped_masked_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp4_grouped_masked_impl(*args, **kwargs)
+
+
+def bf16_m_grouped_gemm_nt_masked(*args, **kwargs):
+    _lazy_init()
+    if _bf16_grouped_masked_impl is None:
+        return _missing(*args, **kwargs)
+    return _bf16_grouped_masked_impl(*args, **kwargs)
+
+
+def m_grouped_fp8_fp4_gemm_nt_nopad(*args, **kwargs):
+    """Grouped GEMM with FP8 per-token activations and W4A8-MXFP4 weights.
+
+    lhs is ``(a_fp8, a_scales)`` with per-token FP8 scales [M, 1]; rhs is
+    ``(packed_weight, preprocessed_scales)`` as returned by
+    `preprocess_weights_and_scales(W4A8_MXFP4_MMA, ...)`. Pass the returned
+    weight inverse scale as the ``inv_scale`` argument; the kernel applies it
+    to the activation row scales, so they must stay plain ``amax / 448``.
+    """
+    _lazy_init()
+    if _fp8_fp4_grouped_nopad_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp8_fp4_grouped_nopad_impl(*args, **kwargs)
+
+
+def m_grouped_fp8_fp4_gemm_nt_fused(*args, **kwargs):
+    _lazy_init()
+    if _fp8_fp4_grouped_fused_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp8_fp4_grouped_fused_impl(*args, **kwargs)
+
+
+def fp8_fp4_m_grouped_gemm_nt_masked(*args, **kwargs):
+    _lazy_init()
+    if _fp8_fp4_grouped_masked_impl is None:
+        return _missing(*args, **kwargs)
+    return _fp8_fp4_grouped_masked_impl(*args, **kwargs)
+
+
+def get_preprocess_mode() -> Any:
+    """Return DeepGEMM's `PreprocessMode` enum."""
+    _lazy_init()
+    if _preprocess_weights_and_scales_impl is None:
+        return _missing()
+    return importlib.import_module("deep_gemm").PreprocessMode
+
+
+def preprocess_weights_and_scales(*args, **kwargs):
+    """Preprocess packed W4 weights and raw group scales for DeepGEMM W4 GEMMs.
+
+    For ``PreprocessMode.W4A8_MXFP4_MMA`` returns
+    ``(weight, adjusted_scales, weight_inv_scale)``; the inverse scale must
+    be applied exactly once per GEMM, preferably as that GEMM's ``inv_scale``
+    argument (folding it into the activation row scales is the equivalent
+    alternative).
+    """
+    _lazy_init()
+    if _preprocess_weights_and_scales_impl is None:
+        return _missing(*args, **kwargs)
+    return _preprocess_weights_and_scales_impl(*args, **kwargs)
+
+
+def m_grouped_w4a16_gemm_nt_nopad(*args, **kwargs):
+    _lazy_init()
+    if _w4a16_grouped_nopad_impl is None:
+        return _missing(*args, **kwargs)
+    return _w4a16_grouped_nopad_impl(*args, **kwargs)
+
+
+def m_grouped_w4a16_gemm_nt_fused(*args, **kwargs):
+    _lazy_init()
+    if _w4a16_grouped_fused_impl is None:
+        return _missing(*args, **kwargs)
+    return _w4a16_grouped_fused_impl(*args, **kwargs)
+
+
+def w4a16_m_grouped_gemm_nt_masked(*args, **kwargs):
+    _lazy_init()
+    if _w4a16_grouped_masked_impl is None:
+        return _missing(*args, **kwargs)
+    return _w4a16_grouped_masked_impl(*args, **kwargs)
+
+
+def transform_sf_into_required_layout(*args, **kwargs):
+    _lazy_init()
+    if _transform_sf_into_required_layout_impl is None:
+        return _missing(*args, **kwargs)
+    return _transform_sf_into_required_layout_impl(*args, **kwargs)
+
+
+def moe_align_block_size(*args, **kwargs):
+    _lazy_init()
+    if _moe_align_block_size_impl is None:
+        return _missing(*args, **kwargs)
+    return _moe_align_block_size_impl(*args, **kwargs)
+
+
+def has_fused_act_quant() -> bool:
+    """Whether DeepGEMM exposes the fused activation(+quant) kernels.
+
+    Older DeepGEMM builds only ship the activation inside the GEMM epilogue and
+    therefore lack the standalone `activation_and_mul` entry point.
+    """
+    _lazy_init()
+    return _activation_and_mul_impl is not None and _quant_mode_impl is not None
+
+
+def has_masked_fused_act_quant() -> bool:
+    """Whether DeepGEMM can run activation(+quant) straight from a masked MoE
+    buffer, i.e. `activation_and_mul_masked(..., masked_m, ...)` with per-row
+    expert token counts.
+    """
+    _lazy_init()
+    return (
+        _activation_and_mul_masked_impl is not None
+        and _activation_and_mul_impl is not None
+        and _activation_mode_impl is not None
+        and _quant_mode_impl is not None
+    )
+
+
+def has_int8_mqa_logits() -> bool:
+    """Whether DeepGEMM exposes the Zhenwu-810E-only INT8 DSA logits.
+
+    Capability (8,0) PPU targets have no FP8 MMA, so their indexer scores
+    quantise Q/K to int8 and need both the dense and the paged entry point;
+    older DeepGEMM builds export neither.
+    """
+    _lazy_init()
+    return _int8_mqa_logits_impl is not None and _int8_paged_mqa_logits_impl is not None
+
+
+def get_activation_mode() -> Any:
+    """Return DeepGEMM's current `ActivationMode` enum."""
+    _lazy_init()
+    if _activation_mode_impl is None:
+        return _missing()
+    return _activation_mode_impl
+
+
+def get_quant_mode() -> Any:
+    """Return DeepGEMM's current `QuantMode` enum."""
+    _lazy_init()
+    if _quant_mode_impl is None:
+        return _missing()
+    return _quant_mode_impl
+
+
+def activation_and_mul(*args, **kwargs):
+    """Fused `activation(gate) * up` with the `QuantMode` epilogue.
+
+    Signature: `activation_and_mul(activation_mode, quant_mode, input, *,
+    swiglu_limit=None, beta=None, linear_beta=None, weight_inv_scale=1.0,
+    reorder_scale=None, route_ids=None)`.
+
+    `weight_inv_scale` only shifts the `FP8_CHANNEL` row scales. Prefer the
+    consuming W4A8 GEMM's ``inv_scale`` instead, so the activation scales stay
+    plain per-token ``amax / 448`` and the shift is applied exactly once.
+    """
+    _lazy_init()
+    if _activation_and_mul_impl is None:
+        return _missing(*args, **kwargs)
+    return _activation_and_mul_impl(*args, **kwargs)
+
+
+def activation_and_mul_masked(*args, **kwargs):
+    """Dense-layout activation on `[E, T, 2*N]` that only visits valid rows.
+
+    `masked_m` is a contiguous int32 `[E]` device tensor with the per-expert
+    token count; rows `>= masked_m[e]` are never written, so they must be
+    treated as garbage by the caller (the masked GEMMs never read them).
+    """
+    _lazy_init()
+    if _activation_and_mul_masked_impl is None:
+        return _missing(*args, **kwargs)
+    return _activation_and_mul_masked_impl(*args, **kwargs)
+
+
+def fp8_mqa_logits(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    clean_logits: bool,
+    *,
+    max_seqlen_k: int = 0,
+) -> torch.Tensor:
+    """Compute M890 FP8 DSA logits with FP32 weights and output.
+
+    Args:
+        q: Query tensor of shape [M, H, D]. Casted to
+            `torch.float8_e4m3fn` by caller.
+        kv: Tuple `(k_fp8, k_scales)` where `k_fp8` has shape [N, D] with
+            dtype `torch.float8_e4m3fn` and `k_scales` has shape [N])
+            with dtype `torch.float32`.
+        weights: weights of shape [M, H], dtype `torch.float32`.
+        cu_seqlen_ks: Start indices (inclusive) for valid K per query position,
+            shape [M], dtype int32.
+        cu_seqlen_ke: End indices (exclusive) for valid K per query position,
+            shape [M], dtype int32.
+        clean_logits: Must be False; invalid output columns are unspecified.
+        max_seqlen_k: Positive query-window capacity enables relative columns.
+            Zero retains global columns for legacy callers.
+
+    Returns:
+        FP32 [M, max_seqlen_k] in compressed mode, otherwise [M, N].
+    """
+    _lazy_init()
+    if _fp8_mqa_logits_impl is None:
+        return _missing()
+    return _fp8_mqa_logits_impl(
+        q,
+        kv,
+        weights,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        clean_logits=clean_logits,
+        max_seqlen_k=max_seqlen_k,
+    )
+
+
+def int8_mqa_logits(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    clean_logits: bool,
+    *,
+    max_seqlen_k: int = 0,
+) -> torch.Tensor:
+    """Compute INT8 MQA logits for a single sequence without KV paging.
+
+    Args:
+        q: Query tensor of shape [M, H, D]. Casted to
+            `torch.int8` by caller.
+        kv: Tuple `(k_int8, k_scales)` where `k_int8` has shape [N, D] with
+            dtype `torch.int8` and `k_scales` has shape [N] (or
+            [N, 1]) with dtype `torch.float32`.
+        weights: [M, H], BF16 or FP32, with Q scales already folded in.
+        cu_seqlen_ks: Start indices (inclusive) for valid K per query position,
+            shape [M], dtype int32.
+        cu_seqlen_ke: End indices (exclusive) for valid K per query position,
+            shape [M], dtype int32.
+        clean_logits: Must be False; invalid output columns are unspecified.
+        max_seqlen_k: Positive query-window capacity enables relative columns.
+            Zero retains global columns for legacy callers.
+
+    Returns:
+        [M, max_seqlen_k] in compressed mode, otherwise [M, N]. Output dtype
+        follows weights (BF16 or FP32). Supported only on Zhenwu 810E.
+    """
+    _lazy_init()
+    if _int8_mqa_logits_impl is None:
+        return _missing()
+    return _int8_mqa_logits_impl(
+        q,
+        kv,
+        weights,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        clean_logits=clean_logits,
+        max_seqlen_k=max_seqlen_k,
+    )
+
+
+def fp8_fp4_mqa_logits(
+    q: tuple[torch.Tensor, torch.Tensor | None],
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    clean_logits: bool,
+    logits_dtype: torch.dtype | None = None,
+    *,
+    max_seqlen_k: int,
+) -> torch.Tensor:
+    """Weighted MXFP4 API at PPU DeepGEMM 4869f1e3344a.
+
+    Returns BF16 logits with columns relative to each query's K start.
+    ``max_seqlen_k`` is a positive host-known bound in compressed KV-position
+    units, covering every query's valid window. Weights must already be BF16;
+    preserve caller-owned padded row views without casting or repacking.
+    Legacy FP8 uses ``fp8_mqa_logits`` instead. The retained compatibility
+    arguments must not request cleaning or an unsupported output dtype.
+    """
+    if clean_logits or logits_dtype not in (None, torch.bfloat16):
+        raise ValueError("PPU weighted MXFP4 emits BF16 logits with unfilled tails")
+    if weights.dtype != torch.bfloat16:
+        raise TypeError("PPU weighted MXFP4 requires BF16 weights from the producer")
+    if max_seqlen_k <= 0:
+        raise ValueError("PPU weighted MXFP4 requires positive max_seqlen_k")
+    _lazy_init()
+    if _fp8_fp4_mqa_logits_impl is None:
+        return _missing()
+    return _fp8_fp4_mqa_logits_impl(
+        q,
+        kv,
+        weights,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        max_seqlen_k=max_seqlen_k,
+    )
+
+
+def get_paged_mqa_logits_metadata(
+    context_lens: torch.Tensor,
+    block_size: int,
+    num_sms: int,
+    metadata_extra: tuple[int, int, int, torch.dtype],
+    indices: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Build opaque PPU scheduling metadata for paged MQA logits.
+
+    Args:
+        context_lens: Tensor of shape [B, next_n], dtype int32; effective context
+            length per query row. DeepGEMM requires the 2-D form here and checks
+            ``next_n == metadata_extra[0]``. Weighted DSA flattens it to
+            contiguous [Q,1] rows with ``metadata_extra=(1,H,logical_D,qk_dtype)``.
+        block_size: KV-cache block size in tokens (e.g., 64).
+        num_sms: Number of SMs available. Use the current PPU SM count,
+            matching compute.
+        metadata_extra: ``(next_n, num_heads, logical head_dim, qk_dtype)`` tile
+            hint. Mandatory for every paged DSA/AVG metadata call on PPU:
+            DeepGEMM rejects a missing hint rather than fall back to a possibly
+            much slower schedule. Forwarded by keyword because the DeepGEMM
+            entry's fourth positional parameter is `indices`.
+        indices: Request ownership ids [Q] for the weighted MXFP4 path;
+            legacy FP8/INT8 omit them.
+
+    Returns:
+        Backend-specific tensor consumed by `fp8_paged_mqa_logits` to
+        schedule work across SMs.
+    """
+    _lazy_init()
+    if _get_paged_mqa_logits_metadata_impl is None:
+        return _missing()
+    kwargs = {}
+    if indices is not None:
+        kwargs["indices"] = indices
+    return _get_paged_mqa_logits_metadata_impl(
+        context_lens,
+        block_size,
+        num_sms,
+        metadata_extra=metadata_extra,
+        **kwargs,
+    )
+
+
+def fp8_paged_mqa_logits(
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    schedule_metadata: torch.Tensor,
+    max_model_len: int,
+    clean_logits: bool,
+) -> torch.Tensor:
+    """Compute M890 FP8 paged DSA logits with FP32 weights/output.
+
+    Q is [Q,1,H,D], weights [Q,H], contiguous int32 context_lens [Q,1],
+    and block_tables has one int32 row per query. The byte-view KV cache
+    [pages,P,1,D+4] stores all values then all FP32 scales within each page,
+    with optional padding between pages. It is not interleaved per token.
+    max_model_len bounds every context length in KV-position units.
+    clean_logits must be False; top-k must mask unspecified tails.
+    Return FP32 [Q,max_model_len].
+    """
+    _lazy_init()
+    if _fp8_paged_mqa_logits_impl is None:
+        return _missing()
+    return _fp8_paged_mqa_logits_impl(
+        q_fp8,
+        kv_cache_fp8,
+        weights,
+        context_lens,
+        block_tables,
+        schedule_metadata,
+        max_model_len,
+        clean_logits=clean_logits,
+    )
+
+
+def int8_paged_mqa_logits(
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    schedule_metadata: torch.Tensor,
+    max_model_len: int,
+    clean_logits: bool,
+) -> torch.Tensor:
+    """Compute 810E INT8 paged DSA logits; output dtype follows weights.
+
+    q_fp8 and kv_cache_fp8 retain their legacy names but contain true INT8.
+    Q is [Q,1,H,D], weights [Q,H] (BF16 or FP32, including Q scales),
+    contiguous int32 context_lens [Q,1], and one block-table row per query.
+    Each KV page stores an INT8 value plane then an FP32 scale plane.
+    Return [Q,max_model_len], where max_model_len bounds every context in
+    KV-position units. clean_logits must be False; tails need top-k masking.
+    """
+    _lazy_init()
+    if _int8_paged_mqa_logits_impl is None:
+        return _missing()
+    return _int8_paged_mqa_logits_impl(
+        q_fp8,
+        kv_cache_fp8,
+        weights,
+        context_lens,
+        block_tables,
+        schedule_metadata,
+        max_model_len,
+        clean_logits=clean_logits,
+    )
+
+
+def fp8_fp4_paged_mqa_logits(
+    q: tuple[torch.Tensor, torch.Tensor | None],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    schedule_metadata: torch.Tensor,
+    max_model_len: int,
+    clean_logits: bool,
+    logits_dtype: torch.dtype | None = None,
+    *,
+    indices: torch.Tensor,
+) -> torch.Tensor:
+    """Weighted MXFP4 paged logits, BF16 [Q, max_model_len].
+
+    Q/scales/context/table are per-query with next_n=1. ``indices`` contains
+    real request ownership, shared with metadata generation, including MTP.
+    See PPU DeepGEMM 4869f1e3344a docs/api/indexer.md.
+    """
+    if clean_logits or logits_dtype not in (None, torch.bfloat16):
+        raise ValueError("PPU weighted MXFP4 emits BF16 logits with unfilled tails")
+    if weights.dtype != torch.bfloat16:
+        raise TypeError("PPU weighted MXFP4 requires BF16 weights from the producer")
+    _lazy_init()
+    if _fp8_fp4_paged_mqa_logits_impl is None:
+        return _missing()
+    return _fp8_fp4_paged_mqa_logits_impl(
+        q,
+        kv_cache,
+        weights,
+        context_lens,
+        block_tables,
+        schedule_metadata,
+        max_model_len,
+        indices=indices,
+    )
+
+
+# MXFP4 average-MQA geometry dictated by DeepGEMM's `fp4_paged_mqa_logits`.
+# Only what `metadata_extra` needs lives here; the packed row layout is described
+# by `vllm_fl.dispatch.backends.vendor.thead.ppu.models.qwen4_exp.ops.mxfp4`.
+FP4_AVG_NUM_HEADS = 4
+# DeepGEMM's FP4 AVG entries accept 4 heads, or 8 heads with MXFP4 (M890 only,
+# bf16 logits). The head count sizes the paged schedule buffer, so it must match
+# the scored query's head count exactly.
+FP4_AVG_NUM_HEADS_SUPPORTED = (4, 8)
+FP4_AVG_LOGICAL_HEAD_DIM = 128
+# On M890 `torch.int8` denotes packed MXFP4, not integer arithmetic; DeepGEMM
+# reads it together with the device arch and rejects `torch.uint8` /
+# `torch.float4_e2m1fn_x2` here.
+FP4_AVG_QK_DTYPE = torch.int8
+
+
+def fp4_avg_metadata_extra(
+    next_n: int, num_heads: int = FP4_AVG_NUM_HEADS
+) -> tuple[int, int, int, torch.dtype]:
+    """`metadata_extra` for `get_paged_mqa_logits_metadata` on the FP4 AVG path.
+
+    DeepGEMM sizes the FP4 paged AVG schedule buffer from
+    ``(next_n, num_heads, logical head_dim, qk_dtype)`` and rejects any other
+    combination at launch, so callers must not guess these values. ``num_heads``
+    must be the scored query's actual head count (4 or 8): the schedule's
+    tiles-per-CU differs between them, and a mismatch silently corrupts the
+    launch geometry. The head dimension is the logical one: DeepGEMM halves it
+    internally for MXFP4, so passing the packed 64 would ask for a D32 tile,
+    which it rejects.
+    """
+    if num_heads not in FP4_AVG_NUM_HEADS_SUPPORTED:
+        raise ValueError(
+            "DeepGEMM's FP4 AVG kernels score "
+            f"{FP4_AVG_NUM_HEADS_SUPPORTED} heads only, got {num_heads}"
+        )
+    return (
+        next_n,
+        num_heads,
+        FP4_AVG_LOGICAL_HEAD_DIM,
+        FP4_AVG_QK_DTYPE,
+    )
+
+
+def has_fp4_mqa_avg_logits() -> bool:
+    """Whether DeepGEMM exposes the non-paged MXFP4 average MQA logits kernel.
+
+    Available on DeepGEMM main, so the QSA prefill scorer can rely on it.
+    """
+    _lazy_init()
+    return _fp4_mqa_avg_logits_impl is not None
+
+
+def has_fp4_paged_mqa_avg_logits() -> bool:
+    """Whether DeepGEMM exposes the paged MXFP4 average MQA logits kernel.
+
+    DeepGEMM main rejects paged FP4 avg outright (`avg variant supports fp8
+    only`); the entry point only exists in the PR that lifts that check. The QSA
+    decode scorer keeps no bf16 fallback, so callers must fail loudly with this
+    probe rather than degrade to a layout the kernels cannot read.
+    """
+    _lazy_init()
+    return _fp4_paged_mqa_avg_logits_impl is not None
+
+
+def fp4_mqa_avg_logits(
+    q: tuple[torch.Tensor, torch.Tensor],
+    kv: tuple[torch.Tensor, torch.Tensor],
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    max_seqlen_k: int,
+    q_scale: torch.Tensor | None = None,
+    logits_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Score contiguous MXFP4 keys with the average MQA logits kernel.
+
+    Average mode computes ``sum_h(relu(q_h . k)) * k_scale / sqrt(128)`` with
+    unity head weights, so unlike `fp8_fp4_mqa_logits` there is no `weights`
+    argument and `num_heads` must be one of `FP4_AVG_NUM_HEADS_SUPPORTED`
+    (8 heads requires MXFP4 and bf16 logits). Normalization uses the logical
+    head dimension (128), not the packed one.
+
+    Args:
+        q: Tuple ``(q_values, q_sf)`` where `q_values` is `[M, H, 64]` int8
+            holding two E2M1 values per byte and `q_sf` is `[M, H]` int32
+            holding the packed UE8M0 block scales, with H in (4, 8).
+        kv: Tuple ``(k_values, k_sf)`` where `k_values` is `[N, 64]` int8 and
+            `k_sf` is `[N]` int32.
+        cu_seqlen_ks: Inclusive start of the valid K range per query row, shape
+            `[M]`, dtype int32.
+        cu_seqlen_ke: Exclusive end of the valid K range per query row, shape
+            `[M]`, dtype int32.
+        max_seqlen_k: Width of the compressed logits output, and a mandatory
+            DeepGEMM argument on the FP4 average path -- it has no default. Must
+            be a real upper bound on ``cu_seqlen_ke - cu_seqlen_ks``, which keeps
+            the transient buffer proportional to each request's own context
+            instead of the whole packed key space.
+        q_scale: Optional scalar or per-Q-row multiplier applied after the head
+            reduction.
+        logits_dtype: Output dtype. Defaults to `torch.float32` because the
+            DeepGEMM FP4 entries default to `torch.bfloat16`.
+
+    Returns:
+        Logits of shape `[M, max_seqlen_k]`, dtype `logits_dtype`, compacted
+        relative to `cu_seqlen_ks`. Entries outside a row's valid range are left
+        undefined rather than masked, so the caller has to keep them out of the
+        selection itself: the QSA select passes the per-row valid block count to
+        `persistent_topk` instead of pre-masking the row.
+    """
+    _lazy_init()
+    if _fp4_mqa_avg_logits_impl is None:
+        return _missing()
+    if logits_dtype is None:
+        logits_dtype = torch.float32
+    kwargs = {} if q_scale is None else {"q_scale": q_scale}
+    return _fp4_mqa_avg_logits_impl(
+        q,
+        kv,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        max_seqlen_k=max_seqlen_k,
+        logits_dtype=logits_dtype,
+        **kwargs,
+    )
+
+
+def fp4_paged_mqa_avg_logits(
+    q: tuple[torch.Tensor, torch.Tensor],
+    kv_cache: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    schedule_metadata: torch.Tensor,
+    max_context_len: int,
+    logits_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Score a paged MXFP4 key cache with the average MQA logits kernel.
+
+    Args:
+        q: Tuple ``(q_values, q_sf)`` where `q_values` is `[B, next_n, H, 64]`
+            int8 and `q_sf` is `[B, next_n, H]` int32, with H in (4, 8).
+            `next_n` must be in `[1, 6]`.
+        kv_cache: Paged cache of shape `[num_blocks, page_kv, 1, 68]`, dtype
+            `torch.uint8`. Each page is planar: all `page_kv` rows of 64 packed
+            value bytes first, then `page_kv` rows of 4 UE8M0 scale bytes. The
+            kernel reads scales from `storage_offset + page_kv * head_dim`, so an
+            interleaved per-row layout is silently misread.
+            `page_kv` is a whole framework block of the QSA compressed cache and
+            must be a multiple of 64, which is DeepGEMM's KV compute tile. That
+            cache arrives as one strided slice of the combined hybrid KV block, so
+            `stride(0)` is the block pitch and spans the other caches sharing it
+            -- which is exactly the page pitch the kernel wants, letting the cache
+            be scored in place rather than re-paged into a contiguous copy.
+        context_lens: Effective context length per Q row, shape `[B, next_n]`,
+            dtype int32. The 2-D form is what selects average mode. Logits
+            outside a row's valid window are left undefined rather than masked,
+            so the caller has to keep them out of the selection itself: the QSA
+            select passes the per-row valid block count to DeepSelect's ``end``
+            instead of pre-masking the row.
+        block_tables: Logical-to-physical page map, shape `[B, max_blocks]`,
+            dtype int32. One framework block is one page, so these are the
+            framework block ids vLLM already maintains -- do not expand them.
+        schedule_metadata: From `get_paged_mqa_logits_metadata` built with
+            `metadata_extra=fp4_avg_metadata_extra(next_n, num_heads)` for the
+            scored query's head count. DeepGEMM asserts its size matches
+            `get_num_sms() * tb_per_cu` at launch.
+        max_context_len: Maximum sequence length used to size the logits output.
+        logits_dtype: Output dtype. Defaults to `torch.float32` because the
+            DeepGEMM FP4 entries default to `torch.bfloat16`.
+
+    Returns:
+        Logits of shape `[B * next_n, max_context_len]`, dtype `logits_dtype`,
+        indexed by absolute KV position.
+    """
+    _lazy_init()
+    if _fp4_paged_mqa_avg_logits_impl is None:
+        return _missing()
+    if logits_dtype is None:
+        logits_dtype = torch.float32
+    return _fp4_paged_mqa_avg_logits_impl(
+        q,
+        kv_cache,
+        context_lens,
+        block_tables,
+        schedule_metadata,
+        max_context_len,
+        logits_dtype=logits_dtype,
+    )
+
+
+def tf32_hc_prenorm_gemm(
+    x: torch.Tensor,
+    fn: torch.Tensor,
+    out: torch.Tensor,
+    sqrsum: torch.Tensor,
+    num_split: int,
+) -> torch.Tensor:
+    """
+    Perform the following computation:
+        out = x.float() @ fn.T
+        sqrsum = x.float().square().sum(-1)
+
+    See the caller function for shape requirement
+    """
+    _lazy_init()
+    if _tf32_hc_prenorm_gemm_impl is None:
+        return _missing()
+    return _tf32_hc_prenorm_gemm_impl(
+        x,
+        fn,
+        out,
+        sqrsum,
+        num_split,
+    )
+
+
+def get_compile_mode(*args, **kwargs):
+    _lazy_init()
+    if _get_compile_mode_impl is None:
+        return _missing(*args, **kwargs)
+    return _get_compile_mode_impl(*args, **kwargs)
+
+
+def set_compile_mode(*args, **kwargs):
+    _lazy_init()
+    if _set_compile_mode_impl is None:
+        return _missing(*args, **kwargs)
+    return _set_compile_mode_impl(*args, **kwargs)
+
+
+def _ceil_to_ue8m0(x: torch.Tensor):
+    return torch.pow(2.0, torch.ceil(torch.log2(x.abs())))
+
+
+def _align(x: int, y: int) -> int:
+    return cdiv(x, y) * y
+
+
+# Taken from https://github.com/deepseek-ai/DeepGEMM/blob/v2.1.1/csrc/utils/math.hpp#L19
+def get_tma_aligned_size(x: int, element_size: int) -> int:
+    return _align(x, 16 // element_size)
+
+
+DEFAULT_BLOCK_SIZE = [128, 128]
+
+
+# Taken from https://github.com/deepseek-ai/DeepGEMM/blob/dd6ed14acbc7445dcef224248a77ab4d22b5f240/deep_gemm/utils/math.py#L38
+@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
+def per_block_cast_to_fp8(
+    x: torch.Tensor, block_size: list[int] = DEFAULT_BLOCK_SIZE, use_ue8m0: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    fp8_dtype = current_platform.fp8_dtype()
+    assert x.dim() == 2
+    m, n = x.shape
+    block_m, block_n = block_size
+    x_padded = torch.zeros(
+        (_align(m, block_m), _align(n, block_n)), dtype=x.dtype, device=x.device
+    )
+    x_padded[:m, :n] = x
+    x_view = x_padded.view(-1, block_m, x_padded.size(1) // block_n, block_n)
+    x_amax = x_view.abs().float().amax(dim=(1, 3), keepdim=True).clamp(1e-4)
+    _, fp8_max = get_fp8_min_max()
+    sf = x_amax / fp8_max
+    sf = _ceil_to_ue8m0(sf) if use_ue8m0 else sf
+    x_scaled = (x_view * (1.0 / sf)).to(fp8_dtype)
+    return x_scaled.view_as(x_padded)[:m, :n].contiguous(), sf.view(
+        x_view.size(0), x_view.size(2)
+    )
+
+
+def calc_diff(x: torch.Tensor, y: torch.Tensor):
+    """Return a global difference metric for unit tests.
+
+    DeepGEMM kernels on Blackwell/B200 currently exhibit noticeable per-element
+    error, causing `torch.testing.assert_close` to fail.  Instead of checking
+    every element, we compute a cosine-style similarity over the whole tensor
+    and report `1 - sim`.  Once kernel accuracy improves this helper can be
+    removed.
+    """
+
+    x, y = x.double(), y.double()
+    denominator = (x * x + y * y).sum()
+    sim = 2 * (x * y).sum() / denominator
+    return 1 - sim
+
+
+def should_use_deepgemm_for_fp8_linear(
+    output_dtype: torch.dtype,
+    weight_shape: tuple[int, int],
+    supports_deep_gemm: bool | None = None,
+    *,
+    block_quant: bool = True,
+):
+    if (
+        ppu_envs.VLLM_PPU_DENSE_BACKEND
+        and ppu_envs.VLLM_PPU_DENSE_BACKEND != "deepgemm"
+    ):
+        return False
+
+    if supports_deep_gemm is None:
+        supports_deep_gemm = is_deep_gemm_supported()
+
+    # Channel/tensor scales do not partition K, so channelwise GEMM carries
+    # no shape constraints; blockwise FP8 keeps the 128-element K blocks and
+    # the N multiple.
+    # NOTE: Also synchronized with test_w8a8_block_fp8_deep_gemm_matmul
+    # test inside kernels/quantization/test_block_fp8.py
+    N_MULTIPLE = 64
+    K_MULTIPLE = 128
+
+    supports_shape = not block_quant or (
+        weight_shape[0] % N_MULTIPLE == 0 and weight_shape[1] % K_MULTIPLE == 0
+    )
+    return supports_deep_gemm and output_dtype == torch.bfloat16 and supports_shape
+
+
+@functools.cache
+def is_ppu_15() -> bool:
+    """Return `True` on PPU 1.5 (890p), which reports capability (8, 9)."""
+    return current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
+
+
+# Process-level invariants for the BF16 dense dispatch, resolved once at
+# import time. should_use_deepgemm_for_bf16_linear() runs inside the
+# torch.compile fullgraph capture of the model forward: has_deep_gemm()
+# performs a trial importlib.import_module(), which Dynamo refuses to trace
+# (importlib is a skip directory), and a cold capability probe is equally
+# untraceable. A first evaluation inside the capture region therefore aborts
+# serving with "Attempted to call function marked as skipped" (Aone 89448383).
+# Plain bool constants keep the traced predicate free of graph breaks; both
+# probes fail closed so an early import (platform not yet PPU-aware, no
+# device) only disables the DeepGEMM path, never breaks eager execution.
+try:
+    _BF16_DENSE_DEEPGEMM_AVAILABLE = bool(current_platform.is_ppu() and has_deep_gemm())
+except Exception:
+    _BF16_DENSE_DEEPGEMM_AVAILABLE = False
+
+try:
+    _BF16_DENSE_ANY_N = bool(current_platform.has_device_capability((8, 9)))
+except Exception:
+    _BF16_DENSE_ANY_N = False
+
+
+def should_use_deepgemm_for_bf16_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> bool:
+    """Decide whether an unquantized BF16 dense GEMM should run on DeepGEMM.
+
+    Requires `VLLM_PPU_DENSE_BF16_DEEPGEMM` (explicit opt-in on 810E;
+    default-on on M890+); DeepGEMM dense
+    GEMM only supports K-major (nt) operands, so both A `[..., K]` and
+    B `[N, K]` must be contiguous BF16.  When *bias* is present the caller
+    must fall back to acblas (``F.linear``) to avoid the extra elementwise
+    add overhead.  Otherwise (no bias) callers can use DeepGEMM when all
+    conditions are satisfied.
+
+    N constraints follow PPU DeepGEMM `bf16_gemm_nt`: 890P+ runs any
+    N (odd N and an optimized N=1 path); otherwise -- and on 810E -- N must
+    be even, with the sole exception of the N=1 GEMV path (K % 8 == 0,
+    16-byte-aligned operands). Anything else falls back to acblas instead of
+    failing inside the JIT kernel.
+
+    Compile-safe by construction: apart from the lazy env read, every check
+    reads either a module-level constant resolved at import time or plain
+    tensor attributes, so fullgraph capture never traces importlib or NVML
+    probes. The odd-N alignment branch is dead code under fullgraph on
+    M890+ (_BF16_DENSE_ANY_N is True); data_ptr() arithmetic is untraceable,
+    so chips without any-N support must stay eager for odd-N GEMV.
+    """
+    if bias is not None:
+        return False
+
+    if not ppu_envs.VLLM_PPU_DENSE_BF16_DEEPGEMM:
+        return False
+
+    if not _BF16_DENSE_DEEPGEMM_AVAILABLE:
+        return False
+
+    if weight.dim() != 2:
+        return False
+
+    # 890P+ runs any N; everything else needs even N, or the N=1 GEMV path
+    # (K % 8 == 0, 16-byte-aligned x/w).
+    n, k = weight.shape
+    if n % 2 != 0 and not _BF16_DENSE_ANY_N:
+        if n != 1 or k % 8 != 0:
+            return False
+        if x.data_ptr() % 16 != 0 or weight.data_ptr() % 16 != 0:
+            return False
+
+    return (
+        x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    )
+
+
+def bf16_dense_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """BF16 dense linear via DeepGEMM (K-major operands only).
+
+    Callers must check `should_use_deepgemm_for_bf16_linear` first.
+    """
+    original_shape = x.shape
+    x_2d = x.reshape(-1, original_shape[-1])
+    m = x_2d.shape[0]
+    n = weight.shape[0]
+    output = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    bf16_gemm_nt(x_2d, weight, output)
+    if bias is not None:
+        output = output + bias
+    return output.view(*original_shape[:-1], n)
+
+
+def fp8_mqa_logits_torch(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+) -> torch.Tensor:
+    """Compute FP8 MQA logits for a single sequence without KV paging (CUDA fallback).
+
+    This is a pure PyTorch fallback for CUDA when DeepGEMM is not available.
+
+    Args:
+        q: Query tensor of shape [M, H, D]. Casted to
+            `torch.float8_e4m3fn` by caller.
+        kv: Tuple `(k_fp8, k_scales)` where `k_fp8` has shape [N, D] with
+            dtype `torch.float8_e4m3fn` and `k_scales` has shape [N] (or
+            [N, 1]) with dtype `torch.float32`.
+        weights: weights of shape [M, H], dtype `torch.float32`.
+        cu_seqlen_ks: Start indices (inclusive) for valid K per query position,
+            shape [M], dtype int32.
+        cu_seqlen_ke: End indices (exclusive) for valid K per query position,
+            shape [M], dtype int32.
+
+    Returns:
+        Logits tensor of shape [M, N], dtype `torch.float32`.
+    """
+    kv_fp8, scale = kv
+    seq_len_kv = kv_fp8.shape[0]
+    k = kv_fp8.to(torch.bfloat16)
+    q = q.to(torch.bfloat16)
+
+    mask_lo = (
+        torch.arange(0, seq_len_kv, device=q.device)[None, :] >= cu_seqlen_ks[:, None]
+    )
+    mask_hi = (
+        torch.arange(0, seq_len_kv, device=q.device)[None, :] < cu_seqlen_ke[:, None]
+    )
+    mask = mask_lo & mask_hi
+
+    score = torch.einsum("mhd,nd->hmn", q, k).float() * scale
+    logits = (score.relu() * weights.unsqueeze(-1).transpose(0, 1)).sum(dim=0)
+    logits = logits.masked_fill(~mask, float("-inf"))
+
+    return logits
+
+
+def fp8_paged_mqa_logits_torch(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_model_len: int,
+) -> torch.Tensor:
+    """Compute FP8 MQA logits using paged KV-cache (CUDA fallback).
+
+    This is a pure PyTorch fallback for CUDA when DeepGEMM is not available.
+    Handles head_dim = 132 (128 + 4 for RoPE).
+
+    Args:
+        q: Query tensor of shape [B, next_n, H, D].
+        kv_cache: Paged KV-cache in packed FP8+scale layout with shape
+            [num_blocks, block_size, 1, D+4], dtype `torch.uint8`. The last
+            4 bytes per (block,pos) store the `float` dequant scale.
+        weights: Tensor of shape [B * next_n, H], dtype `torch.float32`.
+        context_lens: Tensor of shape [B], dtype int32; effective context length
+            for each batch element.
+        block_tables: Tensor of shape [B, max_blocks], dtype int32; maps logical
+            block indices to physical blocks in the paged cache.
+        max_model_len: Maximum sequence length used to size the logits output.
+
+    Returns:
+        Logits tensor of shape [B * next_n, max_model_len], dtype
+        `torch.float32`.
+    """
+    fp8_dtype = current_platform.fp8_dtype()
+    batch_size, next_n, heads, dim = q.size()
+    kv_cache, scale = kv_cache[..., :dim], kv_cache[..., dim:]
+    scale = scale.contiguous().view(torch.float)
+    q = q.float()
+    kv_cache = kv_cache.view(fp8_dtype).float() * scale
+    num_blocks, block_size, _, dim = kv_cache.size()
+    logits = torch.full(
+        [batch_size * next_n, max_model_len],
+        float("-inf"),
+        device=q.device,
+        dtype=torch.float32,
+    )
+    for i in range(batch_size):
+        context_len = context_lens[i].item()
+        q_offsets = torch.arange(context_len - next_n, context_len, device=q.device)
+        weight_slice = (
+            weights[i * next_n : (i + 1) * next_n, :].transpose(0, 1).contiguous()
+        )
+        for block_idx in range(cdiv(context_len, block_size)):
+            block_id = block_tables[i][block_idx]
+            qx, kx = q[i], kv_cache[block_id]
+            k_offsets = torch.arange(
+                block_idx * block_size, (block_idx + 1) * block_size, device=q.device
+            )
+            mask = (k_offsets[None, :] < context_len) & (
+                k_offsets[None, :] <= q_offsets[:, None]
+            )
+            s = torch.where(
+                mask[None, :, :],
+                (qx.transpose(0, 1) @ kx.transpose(0, 1).transpose(1, 2)).to(
+                    logits.dtype
+                ),
+                float("-inf"),
+            )
+            s = torch.relu(s) * weight_slice[..., None]
+            s = s.sum(dim=0)
+            logits[
+                i * next_n : (i + 1) * next_n,
+                block_idx * block_size : (block_idx + 1) * block_size,
+            ] = torch.where(k_offsets[None, :] <= q_offsets[:, None], s, float("-inf"))
+    return logits
+
+
+def has_mega_mhc() -> bool:
+    """Return `True` if the installed DeepGEMM exposes the Mega mHC kernel."""
+    _lazy_init()
+    return _mega_mhc_impl is not None
+
+
+def mega_mhc(*args: Any, **kwargs: Any) -> None:
+    """Run the PPU DeepGEMM Mega mHC kernel with caller-owned output tensors.
+
+    Mirrors ``vllm.utils.deep_gemm.mega_mhc`` but resolves the symbol through
+    the PPU-aware wrapper, so a missing kernel fails with the PPU-specific
+    "outdated DeepGEMM" message instead of the upstream one.
+    """
+    _lazy_init()
+    if _mega_mhc_impl is None:
+        _missing(*args, **kwargs)
+    _mega_mhc_impl(*args, **kwargs)
+
+
+__all__ = [
+    "calc_diff",
+    "DeepGemmQuantScaleFMT",
+    "fp8_gemm_nt",
+    "fp8_einsum",
+    "has_fp8_einsum",
+    "m_grouped_fp8_gemm_nt_nopad",
+    "fp8_m_grouped_gemm_nt_masked",
+    "int8_gemm_nt",
+    "bf16_gemm_nt",
+    "bf16_dense_linear",
+    "m_grouped_int8_gemm_nt_nopad",
+    "int8_m_grouped_gemm_nt_masked",
+    "m_grouped_bf16_gemm_nt_nopad",
+    "bf16_m_grouped_gemm_nt_masked",
+    "m_grouped_fp4_gemm_nt_nopad",
+    "m_grouped_fp4_gemm_nt_fused",
+    "fp4_m_grouped_gemm_nt_masked",
+    "m_grouped_fp8_fp4_gemm_nt_nopad",
+    "m_grouped_fp8_fp4_gemm_nt_fused",
+    "fp8_fp4_m_grouped_gemm_nt_masked",
+    "preprocess_weights_and_scales",
+    "get_preprocess_mode",
+    "m_grouped_w4a16_gemm_nt_nopad",
+    "m_grouped_w4a16_gemm_nt_fused",
+    "w4a16_m_grouped_gemm_nt_masked",
+    "fp8_mqa_logits",
+    "fp8_mqa_logits_torch",
+    "fp8_paged_mqa_logits",
+    "fp8_paged_mqa_logits_torch",
+    "int8_mqa_logits",
+    "int8_paged_mqa_logits",
+    "fp8_fp4_mqa_logits",
+    "fp8_fp4_paged_mqa_logits",
+    "fp4_mqa_avg_logits",
+    "fp4_paged_mqa_avg_logits",
+    "has_fp4_mqa_avg_logits",
+    "has_fp4_paged_mqa_avg_logits",
+    "fp4_avg_metadata_extra",
+    "FP4_AVG_NUM_HEADS",
+    "FP4_AVG_NUM_HEADS_SUPPORTED",
+    "FP4_AVG_LOGICAL_HEAD_DIM",
+    "FP4_AVG_QK_DTYPE",
+    "get_paged_mqa_logits_metadata",
+    "per_block_cast_to_fp8",
+    "is_deep_gemm_e8m0_used",
+    "is_deep_gemm_supported",
+    "is_ppu_15",
+    "should_use_deepgemm_for_bf16_linear",
+    "get_num_sms",
+    "should_use_deepgemm_for_fp8_linear",
+    "get_col_major_tma_aligned_tensor",
+    "get_mk_alignment_for_contiguous_layout",
+    "moe_align_block_size",
+    "has_mega_mhc",
+    "mega_mhc",
+    "has_fused_act_quant",
+    "has_masked_fused_act_quant",
+    "get_activation_mode",
+    "get_quant_mode",
+    "activation_and_mul",
+    "activation_and_mul_masked",
+]
