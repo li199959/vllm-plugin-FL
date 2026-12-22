@@ -34,6 +34,13 @@ def register_builtins(registry) -> None:
     Args:
         registry: Registry to register into
     """
+    import os
+
+    if os.getenv("VLLM_FL_PPU") == "1":
+        from vllm_fl.ppu_platform import register_ops
+
+        register_ops(registry)
+
     from .thead import TheadBackend
 
     backend = TheadBackend()

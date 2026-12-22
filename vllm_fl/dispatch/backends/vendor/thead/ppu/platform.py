@@ -1,0 +1,312 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The PPU platform.
+
+PPU hardware is CUDA-compatible, so this class inherits
+:class:`vllm.platforms.cuda.NvmlCudaPlatform` and reuses upstream vLLM's CUDA
+attention backends, distributed communication, compilation and kernel
+infrastructure wholesale. Only genuine PPU differences are overridden.
+
+Deliberately inherited from ``NvmlCudaPlatform`` (do not re-implement):
+``set_device``, ``get_current_memory_usage``, ``get_vit_attn_backend``,
+``get_punica_wrapper``, ``get_device_communicator_cls``, ``supports_fp8``,
+``opaque_attention_op``, ``get_static_graph_wrapper_cls``,
+``stateless_init_device_torch_dist_pg``, ``device_count``,
+``check_if_supports_dtype``, ``insert_blocks_to_device``,
+``swap_out_blocks_to_host``, ``support_hybrid_kv_cache``,
+``support_static_graph_mode``, ``num_compute_units``,
+``use_custom_op_collectives``.
+"""
+
+from __future__ import annotations
+
+from functools import cache
+from typing import TYPE_CHECKING, NamedTuple
+
+import torch
+
+from vllm.logger import init_logger
+from vllm.platforms.cuda import NvmlCudaPlatform
+from vllm.platforms.interface import DeviceCapability, PlatformEnum
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+if TYPE_CHECKING:
+    from vllm.config import SpeculativeConfig, VllmConfig
+    from vllm.v1.attention.backend import AttentionBackend
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+logger = init_logger(__name__)
+
+# PyTorch >= 2.5 enables the cuDNN SDPA backend by default, which crashes on
+# some models. See https://github.com/huggingface/diffusers/issues/9704.
+torch.backends.cuda.enable_cudnn_sdp(False)
+
+
+def _get_attn_backend_class(backend: AttentionBackendEnum) -> type[AttentionBackend]:
+    return backend.get_class()
+
+
+def _retarget_dense_draft_backend(
+    speculative_config: SpeculativeConfig,
+) -> None:
+    """Point a dense MLA draft at PPU's native fp8 FlashMLA decoder.
+
+    Upstream's Kimi K3 config hook (``configure_dense_draft``) pins a dense
+    EAGLE3/DSpark MLA draft to ``FLASHINFER_MLA`` on an fp8 KV cache: the draft
+    holds no cache of its own, it keeps plain fp8 rows at the head of the
+    target's merged pages. PPU has no FlashInfer, so that pin dies in the
+    selector with "compute capability not supported".
+
+    The dense FlashMLA now has an FP8 decode path on PPU -- the patched
+    get_mla_metadata_dense_fp8 forwards to the ppu get_mla_metadata, the
+    _build_decode patch attaches a lazy FlashMLASchedMeta, and
+    flash_mla_with_kvcache_fp8 folds the q/k scales into the ppu dense kernel
+    -- so the draft retargets to ``FLASHMLA``, the same native decoder the
+    target model uses, instead of the previous ``TRITON_MLA`` fallback. Only the
+    decode backend changes: the KV format, the page binding and
+    ``kv_cache_dtype="fp8"`` stay exactly as upstream set them.
+    """
+    if (
+        speculative_config.attention_backend is AttentionBackendEnum.FLASHINFER_MLA
+        and speculative_config.kv_cache_dtype in ("fp8", "fp8_e4m3")
+    ):
+        logger.info(
+            "Retargeting the dense %s draft from FLASHINFER_MLA (unavailable on "
+            "PPU) to FLASHMLA; the fp8 KV rows and page binding are unchanged.",
+            speculative_config.method,
+        )
+        speculative_config.attention_backend = AttentionBackendEnum.FLASHMLA
+
+
+class _BackendCandidate(NamedTuple):
+    backend_class: type[AttentionBackend]
+    backend: AttentionBackendEnum
+    priority: int
+
+
+@cache
+def _get_backend_priorities(
+    use_mla: bool,
+    device_capability: DeviceCapability,
+    num_heads: int | None = None,
+) -> list[AttentionBackendEnum]:
+    """PPU attention backend preference order.
+
+    Lazily resolved to avoid a circular import at module load time.
+    """
+    if use_mla:
+        return [
+            AttentionBackendEnum.FLASHMLA,
+            AttentionBackendEnum.TRITON_MLA,
+            AttentionBackendEnum.FLASHMLA_SPARSE,
+        ]
+    return [
+        AttentionBackendEnum.FLASH_ATTN,
+        AttentionBackendEnum.TRITON_ATTN,
+        AttentionBackendEnum.FLEX_ATTENTION,
+    ]
+
+
+class PPUPlatform(NvmlCudaPlatform):
+    """vLLM platform for PPU accelerators.
+
+    ``_enum`` is deliberately ``PlatformEnum.CUDA`` rather than
+    ``PlatformEnum.OOT``. This is a *compatibility declaration*, not an
+    oversight, and it is the single most consequential decision in this plugin:
+
+    * It makes ``current_platform.is_cuda()`` and ``is_cuda_alike()`` true, so
+      the ~207 upstream call sites that gate CUDA code paths behave correctly on
+      PPU. Declaring ``OOT`` would flip all of them onto non-CUDA paths, which is
+      exactly why vLLM-MetaX has to vendor its own copies of the attention
+      backends, MLA layers and fused-MoE stack.
+    * It makes ``is_out_of_tree()`` false, so the four upstream ``is_out_of_tree``
+      short-circuits that fire *before* the CUDA logic
+      (``model_executor/custom_op.py``, ``fused_moe/oracle/unquantized.py``,
+      ``distributed/parallel_state.py``, ``distributed/stateless_coordinator.py``)
+      correctly fall through to the CUDA behaviour PPU wants.
+
+    PPU is distinguished from real CUDA by ``current_platform.is_ppu()``,
+    available here before general plugins run. The platform-predicate patch
+    later adds the method to the upstream base for non-PPU platforms.
+
+    See ``docs/developer_guide/architecture.md``.
+    """
+
+    _enum = PlatformEnum.CUDA
+    vendor_name: str = "thead"
+    device_name: str = "ppu"
+    device_type: str = "cuda"
+    dispatch_key: str = "CUDA"
+    ray_device_key: str = "GPU"
+    dist_backend: str = "nccl"
+    device_control_env_var: str = "CUDA_VISIBLE_DEVICES"
+    ray_noset_device_env_vars: list[str] = [
+        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES",
+    ]
+
+    @classmethod
+    def is_ppu(cls) -> bool:
+        """Expose PPU identity even before general-plugin patches install.
+
+        Direct imports of registered kernels can precede that lifecycle. Relying
+        on its additive base-class patch makes upstream's __getattr__ return
+        None, turning is_ppu() into a NoneType call at import time.
+        """
+        return True
+
+    @classmethod
+    def is_cumem_allocator_available(cls) -> bool:
+        from vllm_fl.dispatch.backends.vendor.thead.ppu.native.cumem import is_available
+
+        return is_available()
+
+    @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        """HiSparse compute kernels are excluded from the PPU native corpus."""
+        return None
+
+    @classmethod
+    def import_kernels(cls) -> None:
+        """Load PPU's own compiled kernels, then let upstream try its own.
+
+        vLLM funnels all kernel imports through this hook, which makes it the
+        seam for the namespace handshake: a ``VLLM_TARGET_DEVICE=empty`` vLLM
+        leaves ``torch.ops._C`` / ``_moe_C`` unclaimed, and PPU's extensions
+        register into them so every ``vllm/_custom_ops.py`` wrapper resolves
+        with no patching. See ``docs/developer_guide/kernels.md``.
+        """
+        from vllm_fl.dispatch.backends.vendor.thead.ppu import native
+
+        native.install()
+        super().import_kernels()
+
+    @classmethod
+    def get_valid_backends(
+        cls,
+        device_capability: DeviceCapability,
+        attn_selector_config: AttentionSelectorConfig,
+        num_heads: int | None = None,
+    ) -> tuple[
+        list[_BackendCandidate],
+        dict[AttentionBackendEnum, tuple[int, list[str]]],
+    ]:
+        """Validate PPU's backend preference order against the model config.
+
+        Overridden rather than inherited because PPU's viable backend set is a
+        strict subset of CUDA's: FlashInfer, CUTLASS-MLA and the cuDNN paths are
+        not available on PPU, and offering them produces confusing "no valid
+        backend" diagnostics.
+        """
+        valid_backends_priorities: list[_BackendCandidate] = []
+        invalid_reasons: dict[AttentionBackendEnum, tuple[int, list[str]]] = {}
+
+        backend_priorities = _get_backend_priorities(
+            attn_selector_config.use_mla,
+            device_capability,
+            num_heads,
+        )
+        for priority, backend in enumerate(backend_priorities):
+            try:
+                backend_class = _get_attn_backend_class(backend)
+                invalid_reasons_i = backend_class.validate_configuration(
+                    device_capability=device_capability,
+                    **attn_selector_config._asdict(),
+                )
+            except ImportError:
+                invalid_reasons_i = ["ImportError"]
+            if invalid_reasons_i:
+                invalid_reasons[backend] = (priority, invalid_reasons_i)
+            else:
+                valid_backends_priorities.append(
+                    _BackendCandidate(backend_class, backend, priority)
+                )
+
+        return valid_backends_priorities, invalid_reasons
+
+    @classmethod
+    def get_supported_vit_attn_backends(cls) -> list[AttentionBackendEnum]:
+        """Vision-encoder attention backends available on PPU."""
+        if cls.has_device_capability(80):
+            return [
+                AttentionBackendEnum.FLASH_ATTN,
+                AttentionBackendEnum.TRITON_ATTN,
+                AttentionBackendEnum.TORCH_SDPA,
+            ]
+        return [
+            AttentionBackendEnum.FLASH_ATTN,
+            AttentionBackendEnum.TORCH_SDPA,
+            AttentionBackendEnum.TRITON_ATTN,
+        ]
+
+    @classmethod
+    def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
+        """Inject PPU defaults into the resolved vLLM config.
+
+        This is the sanctioned hook for platform-specific config defaults, and
+        it is why none of these settings needs a patch.
+        """
+        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
+            from vllm_fl.dispatch.backends.vendor.thead.ppu.utils.deep_gemm_mega import (
+                check_mega_moe_supported,
+                mma_type_for_expert_dtype,
+                resolve_expert_dtype,
+            )
+
+            config = vllm_config.model_config.hf_text_config
+            # INT8 W8A8 checkpoints pin the 8.0 INT8 kernel; MXFP4 checkpoints
+            # keep the configured mode.
+            mma_type = mma_type_for_expert_dtype(resolve_expert_dtype(vllm_config))
+            expert_dtype = getattr(config, "expert_dtype", "fp4")
+            if expert_dtype != "fp4" and mma_type != "int8xint8":
+                raise ValueError(
+                    "PPU MegaMoE requires MXFP4 experts (expert_dtype=fp4)."
+                )
+            if mma_type == "int8xint8" and vllm_config.parallel_config.enable_eplb:
+                raise ValueError("PPU INT8 MegaMoE does not yet support EPLB.")
+
+            import torch
+
+            # Models without moe_intermediate_size in their config skip the
+            # shape gate here; the expert-layer check re-runs it with the real
+            # geometry.
+            check_mega_moe_supported(
+                torch.device("cuda", torch.cuda.current_device()),
+                config.hidden_size,
+                getattr(config, "moe_intermediate_size", None),
+                mma_type,
+            )
+            # This is an early gate with config-level sizes; every model re-runs
+            # the hardware/shape/activation/API checks at expert construction
+            # with its real (latent, padded) geometry. Kimi, for instance,
+            # builds its experts on routed_expert_hidden_size and padded
+            # dimensions that differ from the config-level hidden size.
+            logger.info_once("PPU DeepGEMM MegaMoE selected MMA type %s.", mma_type)
+
+        compilation_config = vllm_config.compilation_config
+        attention_config = vllm_config.attention_config
+
+        # 0 disables CUDA-graph-time split-KV heuristics, which measurably helps
+        # FA3 on PPU.
+        attention_config.flash_attn_max_num_splits_for_cuda_graph = 0
+
+        # Prefer the compiled dynamic_per_token_scaled_fp8_quant kernel over the
+        # fused Triton kernel torch.compile generates from forward_native: on PPU
+        # the compiled path is faster. Respect an explicit user opt-out.
+        if (
+            "-quant_fp8" not in compilation_config.custom_ops
+            and "+quant_fp8" not in compilation_config.custom_ops
+        ):
+            compilation_config.custom_ops.append("+quant_fp8")
+
+        # Model config hooks have already run, so a dense MLA draft on a hybrid
+        # (KDA + MLA) DSA target has been pinned to a backend PPU cannot select.
+        if vllm_config.speculative_config is not None:
+            _retarget_dense_draft_backend(vllm_config.speculative_config)
+
+    @classmethod
+    def is_arch_support_pdl(cls) -> bool:
+        return False
+
+    @classmethod
+    def use_custom_allreduce(cls) -> bool:
+        """PPU has no custom all-reduce kernel; use NCCL."""
+        return False

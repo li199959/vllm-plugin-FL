@@ -267,6 +267,13 @@ def _install_kunlunxin_fla_alias() -> None:
 
 def register():
     """Register the FL platform."""
+    if os.getenv("VLLM_FL_PPU") == "1":
+        from vllm_fl.dispatch.backends.vendor.thead.ppu import register_shims
+
+        # Install empty-target and FA3 shims before cuda.py is imported.
+        register_shims()
+        return "vllm_fl.ppu_platform.PPUPlatformFL"
+
     _init_vendor_device()
 
     # PlatformFL is accelerator-shaped. For the standard FlagGems ARM target,
@@ -362,6 +369,11 @@ def _register_gdn_packed_decode_patch() -> bool:
 
 def register_model():
     """Register FL runtime extensions after vLLM model discovery."""
+    if os.getenv("VLLM_FL_PPU") == "1":
+        from .ppu_platform import install
+
+        install()
+        return
 
     from vllm.platforms import current_platform
 
