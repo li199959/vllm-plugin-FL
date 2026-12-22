@@ -87,7 +87,7 @@ def install() -> None:
         register_diffkv_backend()
         hook_worker()
 
-    from .dispatch import get_default_manager
+    from .dispatch import get_default_manager, get_logger
     from vllm_fl.dispatch.backends.vendor.thead.ppu.gems.layers import register_layers
 
     mgr = get_default_manager()
@@ -107,7 +107,6 @@ def install() -> None:
     register_layers(resolved["rms_norm"], resolved["silu_and_mul"], use_gems=use_gems)
 
     _installed = True
-    print(
-        f"FL_PPU_READY pid={os.getpid()} rms_norm+silu_and_mul={expected_impl}",
-        flush=True,
+    get_logger(__name__).info(
+        "FL_PPU_READY pid=%s rms_norm+silu_and_mul=%s", os.getpid(), expected_impl
     )

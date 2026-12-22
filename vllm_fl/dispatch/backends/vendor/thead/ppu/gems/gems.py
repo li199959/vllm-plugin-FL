@@ -17,7 +17,10 @@ from pathlib import Path
 
 import torch
 
+from vllm_fl.dispatch.logger_manager import get_logger
 from vllm_fl.ppu_platform import rms_norm as ppu_norm, silu_and_mul as ppu_silu
+
+logger = get_logger(__name__)
 
 MIN_ROWS = int(os.getenv("FL_GEMS_MIN_ROWS", "0"))
 _PPU_HY4 = os.environ.get("FL_PPU_HY4") == "1"
@@ -187,6 +190,10 @@ def initialize_worker() -> None:
     import flaggems_vllm
 
     from .patches import patch_flaggems_ops
+
+    if (flag_gems.vendor_name, flaggems_vllm.vendor_name) != ("thead", "thead"):
+        raise RuntimeError("Both Gems runtimes must detect thead")
+
     patch_flaggems_ops()
 
     if os.environ.get("FL_PPU_MIMO") == "1":
@@ -210,9 +217,6 @@ def initialize_worker() -> None:
 
             ppu_ops.install(route_only=True)
 
-    if (flag_gems.vendor_name, flaggems_vllm.vendor_name) != ("thead", "thead"):
-        raise RuntimeError("Both Gems runtimes must detect thead")
-
     base = os.getenv("FL_GEMS_AUDIT")
     stem = Path(base) / f"pid{os.getpid()}" if base else None
     include = [
@@ -228,7 +232,7 @@ def initialize_worker() -> None:
     )
     if not flag_gems.all_registered_keys():
         raise RuntimeError("Empty FlagGems ATen registry")
-    print("FL_GEMS_ATEN", os.getpid(), flag_gems.all_registered_keys(), flush=True)
+    logger.info("FL_GEMS_ATEN %s %s", os.getpid(), flag_gems.all_registered_keys())
 
     if stem:
         from flag_gems.logging_utils import LogOncePerLocationFilter

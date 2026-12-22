@@ -18,10 +18,8 @@ implementation in the plugin instead of a second hand-written kernel.
 Upstream has no PPU hook on these ops, so ``forward_ppu`` is installed
 additively; the ``custom_op_dispatch`` patch routes ops that upstream sent to
 ``forward_cuda`` and whose class overrides ``forward_ppu`` to this method.
-Everything the fused kernels cannot take -- another dtype, an odd width, a
-non-contiguous input, a missing/old DeepGEMM build, a non-PPU-1.5 device, or a
-kernel failure -- falls back to ``forward_cuda``, i.e. the unchanged upstream
-``vllm::silu_and_mul`` / ``vllm::situ_and_mul`` kernel.
+Unsupported inputs use forward_cuda. Once a DeepGEMM call starts, failures
+propagate to the caller so that a failed launch cannot trigger a second kernel.
 """
 
 from __future__ import annotations
@@ -30,8 +28,6 @@ import functools
 from typing import Any
 
 import torch
-
-from vllm.logger import init_logger
 
 from vllm_fl.dispatch.backends.vendor.thead.ppu import envs as ppu_envs
 from vllm_fl.dispatch.backends.vendor.thead.ppu.patch.utils import patch
@@ -45,13 +41,6 @@ from vllm_fl.dispatch.backends.vendor.thead.ppu.utils.deep_gemm import (
 
 _AFFECTED = ">=0.34.0,<0.35.0"
 _MODULE = "vllm.model_executor.layers.activation"
-
-logger = init_logger(__name__)
-
-# Ops whose fused kernel raised once. A build/shape that cannot run it then
-# costs a single failed call instead of one per activation layer per step, and a
-# kernel that breaks for one activation does not disable the other.
-_DISABLED: set[str] = set()
 
 
 @functools.cache
@@ -74,7 +63,9 @@ def _bf16_activation_modes() -> tuple[Any, Any, Any] | None:
 
 def _packed_shape(x: torch.Tensor) -> tuple[int, int] | None:
     """``(rows, packed width)`` for an input the fused kernels accept, else ``None``."""
-    if x.dtype is not torch.bfloat16 or not x.is_contiguous():
+    if not x.is_cuda or x.dtype is not torch.bfloat16 or not x.is_contiguous():
+        return None
+    if x.ndim == 0 or x.numel() == 0:
         return None
     width = x.shape[-1]
     # Every epilogue derives one row from both gate halves, so the packed gate
@@ -97,32 +88,18 @@ def _fused_act_bf16(
     kernel derives one row from both gate halves, writes BF16 and reports no
     scales, so no separate activation or quantize pass is needed afterwards.
 
-    Returns ``None`` when the fused kernel must not (or cannot) be used, so the
-    caller keeps upstream's ``vllm::<name>`` kernel.
+    Return None only when the input is unsupported before dispatch.
     """
-    if name in _DISABLED:
-        return None
     packed = _packed_shape(x)
     if packed is None:
         return None
 
     rows, width = packed
-    try:
-        fused = activation_and_mul(
-            activation_mode, quant_mode, x.reshape(rows, width), **kwargs
-        )
-    except (AssertionError, RuntimeError) as exc:
-        _DISABLED.add(name)
-        logger.warning_once(
-            f"{name}: DeepGEMM's fused activation kernel is unusable for "
-            f"shape {tuple(x.shape)} ({exc}); falling back to the upstream "
-            f"vllm::{name} kernel for the rest of the run."
-        )
-        return None
-
+    fused = activation_and_mul(
+        activation_mode, quant_mode, x.reshape(rows, width), **kwargs
+    )
     if not isinstance(fused, torch.Tensor):
-        # The quantizing epilogues return (values, scales); BF16 must not.
-        return None
+        raise TypeError(f"DeepGEMM {name} BF16 must return a tensor")
     return fused.reshape(*x.shape[:-1], width // 2)
 
 

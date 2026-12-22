@@ -13,6 +13,8 @@ import functools
 import importlib
 import inspect
 import os
+from contextlib import ExitStack, contextmanager
+from threading import Lock
 
 import torch
 
@@ -21,6 +23,42 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _FLAGGEMS_PATCHED = False
+_PATCH_LOCK = Lock()
+
+
+class _Overrides:
+    """Build replacements without mutating live modules, then install as a group."""
+
+    def __init__(self):
+        self.changes = []
+
+    def stage(self, obj, name, value):
+        self.changes.append((obj, name, value))
+
+    @contextmanager
+    def optional(self, label):
+        """Skip an unavailable API without retaining half of its changes."""
+        start = len(self.changes)
+        try:
+            yield
+        except (ImportError, AttributeError) as exc:
+            del self.changes[start:]
+            logger.debug("Skipped %s: %s", label, exc)
+
+    def op(self, flag_gems, module, name, wrapper):
+        # The registrar may read either the defining module or its public alias.
+        self.stage(module, name, wrapper)
+        if hasattr(flag_gems, name):
+            self.stage(flag_gems, name, wrapper)
+
+    def install(self):
+        originals = [getattr(obj, name) for obj, name, _ in self.changes]
+        with ExitStack() as undo:
+            for (obj, name, value), old in zip(self.changes, originals, strict=True):
+                setattr(obj, name, value)
+                undo.callback(setattr, obj, name, old)
+            undo.pop_all()
+
 
 
 def _is_inner_contiguous(tensor: torch.Tensor) -> bool:
@@ -33,7 +71,7 @@ def _is_inner_contiguous(tensor: torch.Tensor) -> bool:
     return True
 
 
-def _patch_triton37_libentry() -> None:
+def _patch_triton37_libentry(stage=setattr) -> None:
     """Enable complete launch signature handling for PPU Triton 3.7 in LibEntry.
 
     FlagGems / FlagGems-vLLM builds that check ``3 <= minor_version <= 6`` miss
@@ -62,11 +100,11 @@ def _patch_triton37_libentry() -> None:
         except (OSError, TypeError):
             src = ""
         if "3 <= minor_version <= 6" in src:
-            mod.minor_version = 6
-            logger.debug("Applied Triton 3.7 LibEntry launch-signature shim on %s", mod_name)
+            stage(mod, "minor_version", 6)
+            logger.debug("Selected Triton 3.7 LibEntry launch-signature shim on %s", mod_name)
 
 
-def _mark_do_not_specialize(kernel_obj, param_names: tuple[str, ...]) -> None:
+def _mark_do_not_specialize(kernel_obj, param_names: tuple[str, ...], stage=setattr) -> None:
     """Mark scalar parameters as ``do_not_specialize`` on a Triton JIT kernel."""
     target = kernel_obj
     lib_entry = None
@@ -84,92 +122,85 @@ def _mark_do_not_specialize(kernel_obj, param_names: tuple[str, ...]) -> None:
     dns_indices = set()
     for p in params:
         if p.name in param_names:
-            p.do_not_specialize = True
+            stage(p, "do_not_specialize", True)
             dns_indices.add(p.num)
             if p.name not in dns:
                 dns.append(p.name)
-    target.do_not_specialize = dns
+    stage(target, "do_not_specialize", dns)
 
     if lib_entry is not None and hasattr(lib_entry, "do_not_specialize_indices"):
         cur = set(lib_entry.do_not_specialize_indices)
         cur.update(dns_indices)
-        lib_entry.do_not_specialize_indices = cur
+        stage(lib_entry, "do_not_specialize_indices", cur)
         if hasattr(lib_entry, "specialize_indices"):
-            lib_entry.specialize_indices = [
-                idx for idx in lib_entry.specialize_indices if idx not in dns_indices
-            ]
-
-
-def _set_flaggems_override(flag_gems, op_mod, attr_name: str, wrapper) -> None:
-    """Install a live override picked up by ``GeneralOpRegistrar``."""
-    setattr(op_mod, attr_name, wrapper)
-    if hasattr(flag_gems, attr_name):
-        setattr(flag_gems, attr_name, wrapper)
+            stage(
+                lib_entry,
+                "specialize_indices",
+                [idx for idx in lib_entry.specialize_indices if idx not in dns_indices],
+            )
 
 
 def patch_flaggems_ops() -> None:
-    """Install PPU Triton fast paths on FlagGems before ``only_enable()``.
-
-    Overrides are attached to ``flag_gems`` attributes so ``GeneralOpRegistrar``
-    resolves them natively when registering ATen dispatch entries.
-    """
+    """Install the selected overrides once per worker before only_enable()."""
     global _FLAGGEMS_PATCHED
-    if _FLAGGEMS_PATCHED:
-        return
-    _FLAGGEMS_PATCHED = True
+    with _PATCH_LOCK:
+        if _FLAGGEMS_PATCHED:
+            return
+        plan = _Overrides()
+        _prepare_flaggems_ops(plan)
+        plan.install()
+        _FLAGGEMS_PATCHED = True
 
-    _patch_triton37_libentry()
 
+def _prepare_flaggems_ops(plan: _Overrides) -> None:
     import flag_gems
     import triton
 
     from . import ppu_index
 
+    _patch_triton37_libentry(plan.stage)
+    mark = functools.partial(_mark_do_not_specialize, stage=plan.stage)
+
     # Prevent dynamic integer specialization storms in radix sort / cumsum.
-    try:
+    with plan.optional("sort do_not_specialize patch"):
         mod_sort = importlib.import_module("flag_gems.ops.sort")
-        _mark_do_not_specialize(
+        mark(
             mod_sort.compute_global_hist_kernel,
             ("num_passes", "m", "n", "tiles_n_per_cta"),
         )
-        _mark_do_not_specialize(
+        mark(
             mod_sort.sweep,
             ("n_passes", "pass_id", "bit_offset", "m", "N", "OUT_N"),
         )
-    except Exception as exc:
-        logger.debug("Skipped sort do_not_specialize patch: %s", exc)
 
-    try:
+    with plan.optional("cumsum do_not_specialize patch"):
         mod_cumsum = importlib.import_module("flag_gems.ops.cumsum")
-        _mark_do_not_specialize(mod_cumsum.reduce_then_scan_root_scan_kernel_row, ("N",))
-        _mark_do_not_specialize(
+        mark(mod_cumsum.reduce_then_scan_root_scan_kernel_row, ("N",))
+        mark(
             mod_cumsum.reduce_then_scan_block_sum_kernel_row,
             ("N", "tiles_per_cta"),
         )
-        _mark_do_not_specialize(
+        mark(
             mod_cumsum.reduce_then_scan_block_scan_kernel_row,
             ("N", "num_tiles_n", "tiles_per_cta"),
         )
-    except Exception as exc:
-        logger.debug("Skipped cumsum do_not_specialize patch: %s", exc)
 
     fast_idx = os.getenv("FL_FAST_INDEX") == "1"
 
     # Limit mul_broadcast autotune pool when fast path is enabled.
     if fast_idx:
-        try:
+        with plan.optional("mul_broadcast autotune config patch"):
             mod_mul = importlib.import_module("flag_gems.ops.mul")
             kernel = getattr(mod_mul, "mul_broadcast_2d_kernel", None)
             tuner = getattr(kernel, "fn", None)
             if tuner is not None and hasattr(tuner, "configs"):
-                tuner.configs = [
-                    triton.Config({"BLOCK_SIZE": 512}, num_warps=4, num_stages=3),
-                ]
-        except Exception as exc:
-            logger.debug("Skipped mul_broadcast autotune config patch: %s", exc)
+                plan.stage(
+                    tuner, "configs",
+                    [triton.Config({"BLOCK_SIZE": 512}, num_warps=4, num_stages=3)],
+                )
 
     # 1. copy_ (optional cast-only mode)
-    try:
+    with plan.optional("FlagGems copy_ fast path"):
         mod_copy = importlib.import_module("flag_gems.ops.copy")
         orig_copy = mod_copy.copy_
         fallback_keyset = getattr(mod_copy, "_FALLBACK_KEYSET", None)
@@ -193,12 +224,10 @@ def patch_flaggems_ops() -> None:
                 )
             return orig_copy(dst, src, non_blocking)
 
-        _set_flaggems_override(flag_gems, mod_copy, "copy_", copy_)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems copy_ fast path: %s", exc)
+        plan.op(flag_gems, mod_copy, "copy_", copy_)
 
     # 2. index_select (contiguous + inner-contiguous dim=0)
-    try:
+    with plan.optional("FlagGems index_select fast path"):
         mod_is = importlib.import_module("flag_gems.ops.index_select")
         orig_is = mod_is.index_select
         is_log = mod_is.logger
@@ -229,12 +258,10 @@ def patch_flaggems_ops() -> None:
                         return ppu_index.strided_select_dim0(inp, index)
             return orig_is(inp, dim, index)
 
-        _set_flaggems_override(flag_gems, mod_is, "index_select", index_select)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems index_select fast path: %s", exc)
+        plan.op(flag_gems, mod_is, "index_select", index_select)
 
     # 3. index_copy_ (T-Head backend override)
-    try:
+    with plan.optional("FlagGems index_copy_ fast path"):
         mod_ic = importlib.import_module("flag_gems.runtime.backend._thead.ops.index_copy_")
         orig_ic = mod_ic.index_copy_
         ic_log = mod_ic.logger
@@ -265,17 +292,15 @@ def patch_flaggems_ops() -> None:
                 return ppu_index.fast_index_copy_dim0_(inp, index, src)
             return orig_ic(inp, dim, index, src)
 
-        _set_flaggems_override(flag_gems, mod_ic, "index_copy_", index_copy_)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems index_copy_ fast path: %s", exc)
+        plan.op(flag_gems, mod_ic, "index_copy_", index_copy_)
 
     # 4. index (CPU bool mask nonzero + contiguous dim-0 direct gather)
-    try:
+    with plan.optional("FlagGems index fast path"):
         mod_idx = importlib.import_module("flag_gems.ops.index")
         orig_idx = mod_idx.index
         idx_log = mod_idx.logger
         if fast_idx and hasattr(mod_idx, "_linearized_adjacent_index_configs"):
-            mod_idx._linearized_adjacent_index_configs = lambda *a, **k: []
+            plan.stage(mod_idx, "_linearized_adjacent_index_configs", lambda *a, **k: [])
 
         @functools.wraps(orig_idx)
         def index(inp, indices):
@@ -321,12 +346,10 @@ def patch_flaggems_ops() -> None:
 
             return orig_idx(inp, proc)
 
-        _set_flaggems_override(flag_gems, mod_idx, "index", index)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems index fast path: %s", exc)
+        plan.op(flag_gems, mod_idx, "index", index)
 
     # 5. fill_scalar_
-    try:
+    with plan.optional("FlagGems fill_scalar_ fast path"):
         mod_fill = importlib.import_module("flag_gems.ops.fill")
         orig_fill = mod_fill.fill_scalar_
         fill_log = mod_fill.logger
@@ -344,12 +367,10 @@ def patch_flaggems_ops() -> None:
                 return ppu_index.fast_fill_scalar_(self, value)
             return orig_fill(self, value)
 
-        _set_flaggems_override(flag_gems, mod_fill, "fill_scalar_", fill_scalar_)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems fill_scalar_ fast path: %s", exc)
+        plan.op(flag_gems, mod_fill, "fill_scalar_", fill_scalar_)
 
     # 6. nonzero (1D CUDA fast path)
-    try:
+    with plan.optional("FlagGems nonzero fast path"):
         mod_nz = importlib.import_module("flag_gems.ops.nonzero")
         orig_nz = mod_nz.nonzero
         nz_log = mod_nz.logger
@@ -370,12 +391,10 @@ def patch_flaggems_ops() -> None:
                 return torch.unbind(out, dim=1) if as_tuple else out
             return orig_nz(inp, as_tuple=as_tuple)
 
-        _set_flaggems_override(flag_gems, mod_nz, "nonzero", nonzero)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems nonzero fast path: %s", exc)
+        plan.op(flag_gems, mod_nz, "nonzero", nonzero)
 
     # 7. mul (same-shape, 2D broadcast, and strided BF16 scalar row-scale)
-    try:
+    with plan.optional("FlagGems mul fast path"):
         mod_mul = importlib.import_module("flag_gems.ops.mul")
         orig_mul = mod_mul.mul
         mul_log = mod_mul.logger
@@ -437,12 +456,10 @@ def patch_flaggems_ops() -> None:
                 return ppu_index.scale_rows(A, B)
             return orig_mul(A, B, out=out)
 
-        _set_flaggems_override(flag_gems, mod_mul, "mul", mul)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems mul fast path: %s", exc)
+        plan.op(flag_gems, mod_mul, "mul", mul)
 
     # 8. sigmoid
-    try:
+    with plan.optional("FlagGems sigmoid fast path"):
         mod_sig = importlib.import_module("flag_gems.ops.sigmoid")
         orig_sig = mod_sig.sigmoid
         sig_log = mod_sig.logger
@@ -460,12 +477,10 @@ def patch_flaggems_ops() -> None:
                 return ppu_index.fast_sigmoid(self)
             return orig_sig(self)
 
-        _set_flaggems_override(flag_gems, mod_sig, "sigmoid", sigmoid)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems sigmoid fast path: %s", exc)
+        plan.op(flag_gems, mod_sig, "sigmoid", sigmoid)
 
     # 9. add
-    try:
+    with plan.optional("FlagGems add fast path"):
         mod_add = importlib.import_module("flag_gems.ops.add")
         orig_add = mod_add.add
         add_log = mod_add.logger
@@ -516,12 +531,10 @@ def patch_flaggems_ops() -> None:
                     return ppu_index.fast_add_scalar(A, B)
             return orig_add(A, B, alpha=alpha)
 
-        _set_flaggems_override(flag_gems, mod_add, "add", add)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems add fast path: %s", exc)
+        plan.op(flag_gems, mod_add, "add", add)
 
     # 10. sub
-    try:
+    with plan.optional("FlagGems sub fast path"):
         mod_sub = importlib.import_module("flag_gems.ops.sub")
         orig_sub = mod_sub.sub
         sub_log = mod_sub.logger
@@ -554,12 +567,10 @@ def patch_flaggems_ops() -> None:
                 return ppu_index.fast_sub_same(A, B)
             return orig_sub(A, B, alpha=alpha)
 
-        _set_flaggems_override(flag_gems, mod_sub, "sub", sub)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems sub fast path: %s", exc)
+        plan.op(flag_gems, mod_sub, "sub", sub)
 
     # 11. where_self_out
-    try:
+    with plan.optional("FlagGems where_self_out fast path"):
         mod_where = importlib.import_module("flag_gems.ops.where")
         orig_where = mod_where.where_self_out
         where_log = mod_where.logger
@@ -597,12 +608,10 @@ def patch_flaggems_ops() -> None:
                 return ppu_index.fast_where_same(condition, self, other, out=out)
             return orig_where(condition, self, other, out=out)
 
-        _set_flaggems_override(flag_gems, mod_where, "where_self_out", where_self_out)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems where_self_out fast path: %s", exc)
+        plan.op(flag_gems, mod_where, "where_self_out", where_self_out)
 
     # 12. gt_scalar
-    try:
+    with plan.optional("FlagGems gt_scalar fast path"):
         mod_gt = importlib.import_module("flag_gems.ops.gt")
         orig_gt = mod_gt.gt_scalar
         gt_log = mod_gt.logger
@@ -629,12 +638,10 @@ def patch_flaggems_ops() -> None:
                 return ppu_index.fast_gt_scalar(A, B)
             return orig_gt(A, B)
 
-        _set_flaggems_override(flag_gems, mod_gt, "gt_scalar", gt_scalar)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems gt_scalar fast path: %s", exc)
+        plan.op(flag_gems, mod_gt, "gt_scalar", gt_scalar)
 
     # 13. ge_scalar
-    try:
+    with plan.optional("FlagGems ge_scalar fast path"):
         mod_ge = importlib.import_module("flag_gems.ops.ge")
         orig_ge = mod_ge.ge_scalar
         ge_log = mod_ge.logger
@@ -661,12 +668,10 @@ def patch_flaggems_ops() -> None:
                 return ppu_index.fast_ge_scalar(A, B)
             return orig_ge(A, B)
 
-        _set_flaggems_override(flag_gems, mod_ge, "ge_scalar", ge_scalar)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems ge_scalar fast path: %s", exc)
+        plan.op(flag_gems, mod_ge, "ge_scalar", ge_scalar)
 
     # 14. cat (2-tensor contiguous dim=0 / last-dim)
-    try:
+    with plan.optional("FlagGems cat fast path"):
         mod_cat = importlib.import_module("flag_gems.ops.cat")
         orig_cat = mod_cat.cat
         cat_log = mod_cat.logger
@@ -702,9 +707,7 @@ def patch_flaggems_ops() -> None:
                         return ppu_index.fast_cat2_lastdim(a, b)
             return orig_cat(tensors, dim=dim)
 
-        _set_flaggems_override(flag_gems, mod_cat, "cat", cat)
-    except Exception as exc:
-        logger.debug("Skipped FlagGems cat fast path: %s", exc)
+        plan.op(flag_gems, mod_cat, "cat", cat)
 
 
 def register_diffkv_backend() -> None:

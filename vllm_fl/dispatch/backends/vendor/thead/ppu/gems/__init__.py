@@ -1,9 +1,15 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""T-Head PPU PPU runtime integration and Triton operator fast paths.
+"""T-Head PPU runtime integration and Triton operator fast paths.
 
 This package houses the PPU-ZW810E Triton kernels and runtime hooks used when
-running ``vllm-plugin-FL`` on top of PPU vLLM images (``VLLM_FL_PPU=1``):
+running ``vllm-plugin-FL`` on top of PPU vLLM images (``VLLM_FL_PPU=1``).
+
+The PPU kernels are kept here temporarily so the three model paths can be
+deployed with the existing FlagGems packages. Move generic math to FlagGems
+and vLLM-specific kernels to FlagGems-vLLM when their public APIs cover the
+required layouts, mutation semantics and graph execution. Keep registration,
+metadata and workspace ownership in the plugin.
 
 - ``ppu_index``: Direct C-launcher dispatch (``HggcLauncher``) and low-overhead
   Triton elementwise, indexing, RMSNorm, SiLU-and-Mul, and cat kernels.
