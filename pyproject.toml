@@ -99,6 +99,9 @@ include = ["vllm_fl*"]
 
 [tool.setuptools.package-data]
 "vllm_fl.dispatch.config" = ["*.yaml"]
+"vllm_fl.dispatch.backends.vendor.thead.ppu.native.data" = ["*.toml"]
+"vllm_fl.dispatch.backends.vendor.thead.ppu.model_executor.layers.fused_moe.configs" = ["*.json"]
+"vllm_fl.dispatch.backends.vendor.thead.ppu.model_executor.layers.quantization.online_conversion.recipes" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -44,6 +44,14 @@ def register_builtins(registry) -> None:
     Args:
         registry: Registry to register into
     """
+    import os
+
+    if os.getenv("VLLM_FL_PPU") == "1":
+        from vllm_fl.dispatch.backends.vendor.thead.ppu.gems.gems import register
+
+        register(registry)
+        return
+
     import flaggems_vllm
 
     from .flaggems import FlagGemsBackend
